@@ -80,8 +80,12 @@ describe("getCalendarEvents", () => {
     expect(c.end).toBeUndefined();
   });
 
-  it("defaults to a wide window when params are missing", () => {
+  it("defaults to a wide window (now ± 1yr) when params are missing", () => {
+    // The fixed T0 fixtures sit outside the default window, so seed one event
+    // near "now" and assert the no-param call surfaces it.
+    const now = Math.floor(Date.now() / 1000);
+    upsertEvents([ev({ fbid: "near-now", startTs: now, endTs: now + 3600 })]);
     const out = getCalendarEvents();
-    expect(out.length).toBeGreaterThanOrEqual(4);
+    expect(out.map((e) => e.id)).toContain("near-now");
   });
 });
