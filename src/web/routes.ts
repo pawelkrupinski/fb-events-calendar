@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { countEvents } from "../db.js";
-import { getCalendarEvents } from "./events-api.js";
+import { getCalendarEvents, getSources } from "./events-api.js";
 
 interface EventsQuery {
   start?: string;
@@ -13,6 +13,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const { start, end } = req.query;
     return getCalendarEvents(start, end);
   });
+
+  // Sources (groups/organizers) with labels + counts, for the group filter.
+  app.get("/api/sources", async () => getSources());
 
   app.get("/health", async () => ({ status: "ok", events: countEvents() }));
 }

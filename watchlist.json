@@ -1,5 +1,5 @@
 {
-  "_comment": "FB sources to scrape events from. groups = FB groups you belong to; organizers = pages/profiles that host events. Selected: Poznań event groups + local activity scene, from your joined groups. URLs taken verbatim from the discovery scrape.",
+  "_comment": "FB sources to scrape events from. groups = FB groups you belong to; organizers = pages/profiles that host events. labels = display names for the calendar's group filter (keyed by URL). Selected: Poznań event groups + local activity scene.",
   "groups": [
     "https://www.facebook.com/groups/1166144280080326/",
     "https://www.facebook.com/groups/688714142538826/",
@@ -28,5 +28,33 @@
     "https://www.facebook.com/groups/1648804103212881/",
     "https://www.facebook.com/groups/1772665093582604/"
   ],
-  "organizers": []
+  "organizers": [],
+  "labels": {
+    "https://www.facebook.com/groups/1166144280080326/": "Dzieje się w Poznaniu",
+    "https://www.facebook.com/groups/688714142538826/": "DZIEJE SIĘ W POZNANIU - co? gdzie? kiedy?",
+    "https://www.facebook.com/groups/pozwyd/": "POZNAŃ WYDARZENIA",
+    "https://www.facebook.com/groups/397203407069688/": "Wydarzenia w Poznaniu",
+    "https://www.facebook.com/groups/EventsInPoznan/": "Events in Poznan",
+    "https://www.facebook.com/groups/minglesocial/": "International Poznan Events with MINGLE",
+    "https://www.facebook.com/groups/593591460725392/": "DUCHOWY POZNAŃ - WYDARZENIA",
+    "https://www.facebook.com/groups/poznanskiespotkaniazenergia/": "Poznańskie Spotkania Z Energią",
+    "https://www.facebook.com/groups/gdzieswpoznaniu/": "Gdzieś w Poznaniu",
+    "https://www.facebook.com/groups/acroyoga.poznan/": "AcroYoga Poznań",
+    "https://www.facebook.com/groups/1498571150392633/": "Contact Improvisation POZNAŃ",
+    "https://www.facebook.com/groups/771955842830341/": "Kontakt Improwizacja Poznań",
+    "https://www.facebook.com/groups/722201567841044/": "Bachata Poznań",
+    "https://www.facebook.com/groups/kamro16/": "BACHATA & KIZOMBA Poznań",
+    "https://www.facebook.com/groups/zoukpoznan/": "ZOUK POZNAŃ",
+    "https://www.facebook.com/groups/1556159477966655/": "Planszówki Poznań Gramy",
+    "https://www.facebook.com/groups/1417457589412345/": "Kinomani i Filmofile Poznań",
+    "https://www.facebook.com/groups/1688072754945214/": "Saunowanie Poznań",
+    "https://www.facebook.com/groups/nocesaunowe/": "Noce Saunowe / Imprezy Saunowe",
+    "https://www.facebook.com/groups/strefasinglapoznan/": "StrefaSingla POZNAŃ",
+    "https://www.facebook.com/groups/imprezy.boso.naluzie/": "imprezy boso i na luzie * Poznań",
+    "https://www.facebook.com/groups/782866886317468/": "Aktywni Single 40+ Poznań",
+    "https://www.facebook.com/groups/dobre.towarzystwo.poznan/": "Grupa DOBRE TOWARZYSTWO Poznań",
+    "https://www.facebook.com/groups/mytujemy/": "MYTUJEMY POZNAŃ",
+    "https://www.facebook.com/groups/1648804103212881/": "Wiara z Poznania",
+    "https://www.facebook.com/groups/1772665093582604/": "Plemienny Poznań"
+  }
 }

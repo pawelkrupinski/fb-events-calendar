@@ -118,6 +118,17 @@ export function distinctSources(): string[] {
   return rows.map((r) => r.source);
 }
 
+/** Each source with its event count, most events first. */
+export function sourceCounts(): Array<{ source: string; count: number }> {
+  const d = getDb();
+  return d
+    .prepare(
+      `SELECT source, COUNT(*) AS count
+       FROM events GROUP BY source ORDER BY count DESC, source ASC`,
+    )
+    .all() as unknown as Array<{ source: string; count: number }>;
+}
+
 /**
  * Delete every event whose `source` is NOT in `keep`. Used to purge events
  * from groups/organizers removed from the watchlist. Returns rows deleted.

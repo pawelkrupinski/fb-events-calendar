@@ -50,6 +50,10 @@ const watchlistSchema = z.object({
   _comment: z.string().optional(),
   groups: z.array(z.string()).default([]),
   organizers: z.array(z.string()).default([]),
+  // Optional display names keyed by source URL, used for the calendar's
+  // group filter. Purely cosmetic — missing entries fall back to a label
+  // derived from the URL.
+  labels: z.record(z.string(), z.string()).default({}),
 });
 
 export type Watchlist = z.infer<typeof watchlistSchema>;
@@ -64,5 +68,6 @@ export function loadWatchlist(): Watchlist {
   return {
     groups: parsed.groups.filter((s) => !isPlaceholder(s)),
     organizers: parsed.organizers.filter((s) => !isPlaceholder(s)),
+    labels: parsed.labels,
   };
 }

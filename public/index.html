@@ -20,6 +20,25 @@
     </header>
 
     <main>
+      <section id="filters" class="filters" aria-label="Filter by group">
+        <div class="filters-head">
+          <button
+            id="filters-toggle"
+            class="filters-toggle"
+            aria-expanded="true"
+          >
+            Groups <span id="filters-summary" class="filters-summary"></span>
+          </button>
+        </div>
+        <div id="filters-body" class="filters-body">
+          <label class="filter-row filter-all">
+            <input type="checkbox" id="filter-all" checked />
+            <strong>All groups</strong>
+          </label>
+          <div id="filter-list" class="filter-list"></div>
+        </div>
+      </section>
+
       <div id="calendar"></div>
     </main>
 
