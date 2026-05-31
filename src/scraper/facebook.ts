@@ -20,14 +20,6 @@ const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
-/**
- * Max NEW events fetched per source in a single run. Each is a separate page
- * visit, and Facebook throttles after too many, so we bound first-time cost.
- * Already-stored events are skipped entirely (see knownIds), so repeat/cron
- * runs stay cheap and any overflow is picked up on the next run.
- */
-const MAX_EVENTS_PER_SOURCE = 25;
-
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Random pause (human-paced) to avoid hammering Facebook. */
 const jitter = (min = 1200, max = 3000) =>
@@ -229,14 +221,12 @@ export function feedUrl(source: string): string {
  * Extract unique Facebook event IDs from a page: navigate, scroll to trigger
  * lazy-loading, then scan the raw HTML (which catches event links embedded in
  * post bodies / JSON, not just rendered <a> anchors). `maxScrolls` bounds how
- * far we page through the feed; `maxSeeMore` bounds how many rounds of "See
- * more" expansion we do. Returns id→name stubs (name is best-effort).
+ * far we page through the feed. Returns id→name stubs (name is best-effort).
  */
 async function collectEventIds(
   page: import("playwright").Page,
   url: string,
   maxScrolls: number,
-  maxSeeMore: number,
 ): Promise<Map<string, EventStub>> {
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
   await page.waitForTimeout(2000);
@@ -273,28 +263,16 @@ async function collectEventIds(
       return clicked;
     });
 
-  // Scroll AND click "See more" until the link count stabilizes or we exhaust
-  // both budgets. Both matter, and they're decoupled: the feed lazy-loads on
-  // scroll (few scrolls suffice), while some events tabs gate many further
-  // results behind the button (so allow far more See-more rounds than scrolls).
+  // Scroll AND click "See more" until the link count stabilizes or we hit the
+  // cap. Both matter: the feed lazy-loads on scroll, while some events tabs gate
+  // further results behind the button.
   let stable = 0;
   let last = 0;
-  let scrolls = 0;
-  let seeMore = 0;
-  while (stable < 3 && (scrolls < maxScrolls || seeMore < maxSeeMore)) {
-    if (scrolls < maxScrolls) {
-      await page.mouse.wheel(0, 5000);
-      await page.waitForTimeout(800);
-      scrolls++;
-    }
-    let clicked = 0;
-    if (seeMore < maxSeeMore) {
-      clicked = await clickSeeMore();
-      if (clicked) {
-        seeMore++;
-        await page.waitForTimeout(1500);
-      }
-    }
+  for (let i = 0; i < maxScrolls && stable < 5; i++) {
+    await page.mouse.wheel(0, 5000);
+    await page.waitForTimeout(800);
+    const clicked = await clickSeeMore();
+    if (clicked) await page.waitForTimeout(1500);
     const count = await countLinks();
     if (count === last && clicked === 0) stable++;
     else {
@@ -366,14 +344,14 @@ export async function scrapeSource(
     try {
       // Events tab can paginate behind many "See more" clicks (100+ events in
       // big aggregator groups), so allow plenty of pages.
-      merge(await collectEventIds(page, eventsUrl(source), 40, 40));
+      merge(await collectEventIds(page, eventsUrl(source), 40));
     } catch (err) {
       errors.push(`events-tab: ${(err as Error).message}`);
     }
     const tabCount = stubMap.size;
 
     try {
-      merge(await collectEventIds(page, feedUrl(source), 5, 40));
+      merge(await collectEventIds(page, feedUrl(source), 30));
     } catch (err) {
       errors.push(`feed: ${(err as Error).message}`);
     }
@@ -387,19 +365,15 @@ export async function scrapeSource(
     }
 
     // Skip events already stored — we have their details, so there's no need
-    // to re-visit the (expensive, throttle-prone) detail page. Fetch only
-    // genuinely new events, then cap.
+    // to re-visit the (expensive, throttle-prone) detail page. Fetch every
+    // genuinely new event (no per-source cap).
     const knownCount = stubs.filter((s) => knownIds.has(s.id)).length;
     if (knownCount > 0) errors.push(`${knownCount} already stored (skipped)`);
     const fresh = stubs.filter((s) => !knownIds.has(s.id));
 
-    const capped = fresh.slice(0, MAX_EVENTS_PER_SOURCE);
-    if (fresh.length > capped.length) {
-      errors.push(`capped at ${MAX_EVENTS_PER_SOURCE} of ${fresh.length} new events`);
-    }
-
     let consecutiveFails = 0;
-    for (const stub of capped) {
+    let parsed = 0;
+    for (const stub of fresh) {
       await jitter();
       try {
         await page.goto(stub.url, {
@@ -417,8 +391,15 @@ export async function scrapeSource(
           nowTs,
         );
         if (ev) {
-          events.push(ev);
+          parsed++;
           consecutiveFails = 0;
+          // Skip events that have already ended (use end time when known,
+          // otherwise the start time) — we only surface upcoming events.
+          if ((ev.endTs ?? ev.startTs) < nowTs) {
+            errors.push(`event(${stub.id}): in the past, skipped`);
+          } else {
+            events.push(ev);
+          }
         } else {
           errors.push(`event(${stub.id}): no start time found`);
           consecutiveFails++;
@@ -436,8 +417,10 @@ export async function scrapeSource(
     }
 
     // Throttle signal: we tried to fetch new events but every one came back
-    // unparseable. An all-known source (capped empty) reads as done, not throttled.
-    const throttled = capped.length >= 3 && events.length === 0;
+    // unparseable. Gauge on parse success, not kept events, so a source whose
+    // events are all in the past (parsed fine, just filtered) isn't misread as
+    // throttled. An all-known source (no fresh events) reads as done, not throttled.
+    const throttled = fresh.length >= 3 && parsed === 0;
     return { source, sourceType, events, errors, throttled };
   } catch (err) {
     errors.push(`load: ${(err as Error).message}`);
