@@ -301,55 +301,51 @@ export async function scrapeSource(
   const page = await context.newPage();
 
   try {
-    await page.goto(eventsUrl(source), {
-      waitUntil: "domcontentloaded",
-      timeout: 45000,
-    });
-    await page.waitForTimeout(1500);
-
-    // Lazy-loaded list: scroll until the event-link count stabilizes.
-    let stable = 0;
-    let last = 0;
-    for (let i = 0; i < 15 && stable < 3; i++) {
-      await page.mouse.wheel(0, 4000);
-      await page.waitForTimeout(1000);
-      const count = await page.evaluate(
-        () => document.querySelectorAll('a[href*="/events/"]').length,
-      );
-      if (count === last) stable++;
-      else {
-        stable = 0;
-        last = count;
+    // Collect event links from BOTH the events tab AND the main feed/posts.
+    // Aggregator groups post event links in the feed rather than (or as well
+    // as) hosting them on the events tab, and some groups have an empty events
+    // tab entirely — so the feed is often the richer source. Merge the two,
+    // preferring whichever yields a friendly name.
+    const stubMap = new Map<string, EventStub>();
+    const merge = (m: Map<string, EventStub>) => {
+      for (const [id, stub] of m) {
+        const prev = stubMap.get(id);
+        if (!prev) stubMap.set(id, stub);
+        else if (!prev.name && stub.name) stubMap.set(id, stub);
       }
+    };
+
+    try {
+      merge(await collectEventIds(page, eventsUrl(source), 12));
+    } catch (err) {
+      errors.push(`events-tab: ${(err as Error).message}`);
     }
+    const tabCount = stubMap.size;
 
-    const stubs: EventStub[] = await page.evaluate(() => {
-      const out = new Map<string, { id: string; url: string; name: string }>();
-      const anchors = Array.from(
-        document.querySelectorAll<HTMLAnchorElement>('a[href*="/events/"]'),
-      );
-      for (const a of anchors) {
-        const m = a.href.match(/\/events\/(\d{6,})/);
-        if (!m) continue;
-        const id = m[1];
-        if (!out.has(id)) {
-          out.set(id, {
-            id,
-            url: `https://www.facebook.com/events/${id}/`,
-            name: (a.textContent || "").trim(),
-          });
-        }
-      }
-      return Array.from(out.values());
-    });
+    try {
+      merge(await collectEventIds(page, feedUrl(source), 14));
+    } catch (err) {
+      errors.push(`feed: ${(err as Error).message}`);
+    }
+    const feedOnly = stubMap.size - tabCount;
 
+    const stubs = [...stubMap.values()];
     if (stubs.length === 0) {
       errors.push("no event links found (group may have none, or markup changed)");
+    } else {
+      errors.push(`found ${stubs.length} event link(s) (tab:${tabCount} +feed:${feedOnly})`);
     }
 
-    const capped = stubs.slice(0, MAX_EVENTS_PER_SOURCE);
-    if (stubs.length > capped.length) {
-      errors.push(`capped at ${MAX_EVENTS_PER_SOURCE} of ${stubs.length} events`);
+    // Skip events already stored — we have their details, so there's no need
+    // to re-visit the (expensive, throttle-prone) detail page. Fetch only
+    // genuinely new events, then cap.
+    const knownCount = stubs.filter((s) => knownIds.has(s.id)).length;
+    if (knownCount > 0) errors.push(`${knownCount} already stored (skipped)`);
+    const fresh = stubs.filter((s) => !knownIds.has(s.id));
+
+    const capped = fresh.slice(0, MAX_EVENTS_PER_SOURCE);
+    if (fresh.length > capped.length) {
+      errors.push(`capped at ${MAX_EVENTS_PER_SOURCE} of ${fresh.length} new events`);
     }
 
     let consecutiveFails = 0;
@@ -389,8 +385,9 @@ export async function scrapeSource(
       }
     }
 
-    // Throttle signal: the list clearly had events but none parsed.
-    const throttled = stubs.length >= 3 && events.length === 0;
+    // Throttle signal: we tried to fetch new events but every one came back
+    // unparseable. An all-known source (capped empty) reads as done, not throttled.
+    const throttled = capped.length >= 3 && events.length === 0;
     return { source, sourceType, events, errors, throttled };
   } catch (err) {
     errors.push(`load: ${(err as Error).message}`);
