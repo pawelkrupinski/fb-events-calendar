@@ -239,16 +239,50 @@ async function collectEventIds(
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
   await page.waitForTimeout(2000);
 
-  // Scroll until the link count stabilizes or we hit the cap.
+  const countLinks = () =>
+    page.evaluate(
+      () =>
+        (document.documentElement.innerHTML.match(/\/events\/\d{6,}/g) || [])
+          .length,
+    );
+
+  /**
+   * Some events tabs paginate behind a "See more" button instead of (or as
+   * well as) infinite scroll — without clicking it we only ever see the first
+   * batch. Click any such leaf control; returns how many were clicked. Matches
+   * FB's localized labels.
+   */
+  const clickSeeMore = () =>
+    page.evaluate(() => {
+      const labels = ["see more", "zobacz więcej"];
+      let clicked = 0;
+      for (const el of Array.from(
+        document.querySelectorAll<HTMLElement>("span, div"),
+      )) {
+        if (el.children.length > 0) continue; // leaf nodes only
+        const t = (el.textContent || "").trim().toLowerCase();
+        if (labels.includes(t)) {
+          const target = (el.closest('[role="button"]') as HTMLElement) ?? el;
+          target.scrollIntoView();
+          target.click();
+          clicked++;
+        }
+      }
+      return clicked;
+    });
+
+  // Scroll AND click "See more" until the link count stabilizes or we hit the
+  // cap. Both matter: the feed lazy-loads on scroll, while some events tabs gate
+  // further results behind the button.
   let stable = 0;
   let last = 0;
   for (let i = 0; i < maxScrolls && stable < 3; i++) {
     await page.mouse.wheel(0, 5000);
-    await page.waitForTimeout(1100);
-    const count = await page.evaluate(
-      () => (document.documentElement.innerHTML.match(/\/events\/\d{6,}/g) || []).length,
-    );
-    if (count === last) stable++;
+    await page.waitForTimeout(800);
+    const clicked = await clickSeeMore();
+    if (clicked) await page.waitForTimeout(1500);
+    const count = await countLinks();
+    if (count === last && clicked === 0) stable++;
     else {
       stable = 0;
       last = count;
@@ -316,14 +350,16 @@ export async function scrapeSource(
     };
 
     try {
-      merge(await collectEventIds(page, eventsUrl(source), 12));
+      // Events tab can paginate behind many "See more" clicks (100+ events in
+      // big aggregator groups), so allow plenty of pages.
+      merge(await collectEventIds(page, eventsUrl(source), 40));
     } catch (err) {
       errors.push(`events-tab: ${(err as Error).message}`);
     }
     const tabCount = stubMap.size;
 
     try {
-      merge(await collectEventIds(page, feedUrl(source), 14));
+      merge(await collectEventIds(page, feedUrl(source), 16));
     } catch (err) {
       errors.push(`feed: ${(err as Error).message}`);
     }
