@@ -21,12 +21,12 @@ const USER_AGENT =
   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 /**
- * Max events fetched per source. Each event is a separate page visit, and
- * Facebook starts throttling after a few dozen, so keep this modest — a
- * calendar mostly cares about upcoming events, and repeated cron runs fill in
- * the rest over time.
+ * Max NEW events fetched per source in a single run. Each is a separate page
+ * visit, and Facebook throttles after too many, so we bound first-time cost.
+ * Already-stored events are skipped entirely (see knownIds), so repeat/cron
+ * runs stay cheap and any overflow is picked up on the next run.
  */
-const MAX_EVENTS_PER_SOURCE = 15;
+const MAX_EVENTS_PER_SOURCE = 25;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Random pause (human-paced) to avoid hammering Facebook. */
@@ -220,6 +220,70 @@ export function eventsUrl(source: string): string {
   return /\/events$/.test(base) ? base : `${base}/events`;
 }
 
+/** The source's main feed (posts) — strip a trailing /events if present. */
+export function feedUrl(source: string): string {
+  return source.replace(/\/+$/, "").replace(/\/events$/, "");
+}
+
+/**
+ * Extract unique Facebook event IDs from a page: navigate, scroll to trigger
+ * lazy-loading, then scan the raw HTML (which catches event links embedded in
+ * post bodies / JSON, not just rendered <a> anchors). `maxScrolls` bounds how
+ * far we page through the feed. Returns id→name stubs (name is best-effort).
+ */
+async function collectEventIds(
+  page: import("playwright").Page,
+  url: string,
+  maxScrolls: number,
+): Promise<Map<string, EventStub>> {
+  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
+  await page.waitForTimeout(2000);
+
+  // Scroll until the link count stabilizes or we hit the cap.
+  let stable = 0;
+  let last = 0;
+  for (let i = 0; i < maxScrolls && stable < 3; i++) {
+    await page.mouse.wheel(0, 5000);
+    await page.waitForTimeout(1100);
+    const count = await page.evaluate(
+      () => (document.documentElement.innerHTML.match(/\/events\/\d{6,}/g) || []).length,
+    );
+    if (count === last) stable++;
+    else {
+      stable = 0;
+      last = count;
+    }
+  }
+
+  return page.evaluate(() => {
+    const out = new Map<string, { id: string; url: string; name: string }>();
+    // Friendly names from rendered anchors, keyed by id.
+    const names = new Map<string, string>();
+    for (const a of Array.from(
+      document.querySelectorAll<HTMLAnchorElement>('a[href*="/events/"]'),
+    )) {
+      const m = a.href.match(/\/events\/(\d{6,})/);
+      const text = (a.textContent || "").trim();
+      if (m && text && !names.has(m[1])) names.set(m[1], text);
+    }
+    // All ids from the raw HTML (superset of the anchors above).
+    const re = /\/events\/(\d{6,})/g;
+    let m: RegExpExecArray | null;
+    const html = document.documentElement.innerHTML;
+    while ((m = re.exec(html))) {
+      const id = m[1];
+      if (!out.has(id)) {
+        out.set(id, {
+          id,
+          url: `https://www.facebook.com/events/${id}/`,
+          name: names.get(id) || "",
+        });
+      }
+    }
+    return Array.from(out.values());
+  }).then((arr) => new Map(arr.map((s) => [s.id, s])));
+}
+
 /**
  * Scrape one source (group / page / profile) using the shared browser context:
  * open the events tab, scroll to load cards, collect event links, then visit
@@ -230,6 +294,7 @@ export async function scrapeSource(
   source: string,
   sourceType: SourceType,
   nowTs: number,
+  knownIds: Set<string> = new Set(),
 ): Promise<SourceResult> {
   const errors: string[] = [];
   const events: AppEvent[] = [];

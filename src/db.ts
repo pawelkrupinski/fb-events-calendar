@@ -130,6 +130,19 @@ export function sourceCounts(): Array<{ source: string; count: number }> {
 }
 
 /**
+ * fbids of events already stored. The scraper uses this to skip the expensive
+ * per-event detail page-load for events it already has, which keeps repeat /
+ * cron runs cheap and well under Facebook's throttling threshold.
+ */
+export function knownEventIds(): Set<string> {
+  const d = getDb();
+  const rows = d.prepare(`SELECT fbid FROM events`).all() as unknown as Array<{
+    fbid: string;
+  }>;
+  return new Set(rows.map((r) => r.fbid));
+}
+
+/**
  * Delete every event whose `source` is NOT in `keep`. Used to purge events
  * from groups/organizers removed from the watchlist. Returns rows deleted.
  */

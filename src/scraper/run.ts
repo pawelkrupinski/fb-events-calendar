@@ -10,6 +10,7 @@ import {
   closeDb,
   distinctSources,
   purgeSourcesNotIn,
+  knownEventIds,
 } from "../db.js";
 import type { SourceType } from "../models.js";
 import { openSession, scrapeSource, sourcePause } from "./facebook.js";
@@ -41,13 +42,15 @@ function watchlistSources(): Source[] {
  */
 async function scrapeAndStore(sources: Source[]): Promise<number> {
   const nowTs = Math.floor(Date.now() / 1000);
+  // Skip re-fetching events we already have (cheap repeat/cron runs).
+  const known = knownEventIds();
   let total = 0;
   let throttledStreak = 0;
   const session = await openSession();
   try {
     for (let i = 0; i < sources.length; i++) {
       const { url, type } = sources[i];
-      const res = await scrapeSource(session.context, url, type, nowTs);
+      const res = await scrapeSource(session.context, url, type, nowTs, known);
       console.log(`  • [${type}] ${url} → ${res.events.length} event(s)`);
       for (const e of res.errors) console.warn(`      ! ${e}`);
 
