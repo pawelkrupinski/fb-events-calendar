@@ -1,9 +1,32 @@
 {
-  "_comment": "Facebook sources to scrape events from. Use full URLs or bare IDs/usernames. groups = FB groups you belong to (events tab). organizers = pages or profiles that host events you want to follow. Remove the EXAMPLE_ placeholders.",
+  "_comment": "FB sources to scrape events from. groups = FB groups you belong to; organizers = pages/profiles that host events. Selected: Poznań event groups + local activity scene, from your joined groups. URLs taken verbatim from the discovery scrape.",
   "groups": [
-    "https://www.facebook.com/groups/EXAMPLE_GROUP_ID"
+    "https://www.facebook.com/groups/1166144280080326/",
+    "https://www.facebook.com/groups/688714142538826/",
+    "https://www.facebook.com/groups/pozwyd/",
+    "https://www.facebook.com/groups/397203407069688/",
+    "https://www.facebook.com/groups/EventsInPoznan/",
+    "https://www.facebook.com/groups/minglesocial/",
+    "https://www.facebook.com/groups/593591460725392/",
+    "https://www.facebook.com/groups/poznanskiespotkaniazenergia/",
+    "https://www.facebook.com/groups/gdzieswpoznaniu/",
+    "https://www.facebook.com/groups/acroyoga.poznan/",
+    "https://www.facebook.com/groups/1498571150392633/",
+    "https://www.facebook.com/groups/771955842830341/",
+    "https://www.facebook.com/groups/722201567841044/",
+    "https://www.facebook.com/groups/kamro16/",
+    "https://www.facebook.com/groups/zoukpoznan/",
+    "https://www.facebook.com/groups/1556159477966655/",
+    "https://www.facebook.com/groups/1417457589412345/",
+    "https://www.facebook.com/groups/1688072754945214/",
+    "https://www.facebook.com/groups/nocesaunowe/",
+    "https://www.facebook.com/groups/strefasinglapoznan/",
+    "https://www.facebook.com/groups/imprezy.boso.naluzie/",
+    "https://www.facebook.com/groups/782866886317468/",
+    "https://www.facebook.com/groups/dobre.towarzystwo.poznan/",
+    "https://www.facebook.com/groups/mytujemy/",
+    "https://www.facebook.com/groups/1648804103212881/",
+    "https://www.facebook.com/groups/1772665093582604/"
   ],
-  "organizers": [
-    "https://www.facebook.com/EXAMPLE_PAGE"
-  ]
+  "organizers": []
 }

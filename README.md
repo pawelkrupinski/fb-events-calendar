@@ -5,9 +5,8 @@ you belong to** and from **organizers (pages/profiles) you choose to watch** —
 and shows them in a calendar with **monthly** and **weekly** views.
 
 Built in TypeScript: a [Fastify](https://fastify.dev) server serving a
-[FullCalendar](https://fullcalendar.io) front end, a scraper built on
-[`facebook-event-scraper`](https://github.com/francescov1/facebook-event-scraper),
-and a SQLite store (Node's built-in `node:sqlite`).
+[FullCalendar](https://fullcalendar.io) front end, a [Playwright](https://playwright.dev)
+browser-driven scraper, and a SQLite store (Node's built-in `node:sqlite`).
 
 ## Why scraping (and why TypeScript)
 
@@ -18,9 +17,12 @@ Facebook has closed the official routes for this:
 - The **Facebook Groups API was removed in April 2024**, so `/{group-id}/events`
   no longer exists at any version.
 
-The only maintained library anywhere that fetches event **lists** from groups,
-pages and profiles with a logged-in session is `facebook-event-scraper`, which
-is Node/TypeScript — hence the whole app is TypeScript.
+So the app scrapes the logged-in site directly. Plain HTTP scrapers (including
+the `facebook-event-scraper` npm library) are blocked by Facebook even with
+valid session cookies — they get a 400 / login wall. A real browser session
+with the same cookies works, so the scraper drives **Playwright** (headless
+Chromium): it opens each source's events tab, collects the event links, and
+visits each event to extract details.
 
 ## ⚠️ Risk & terms
 
@@ -38,7 +40,8 @@ Requires **Node ≥ 22** (uses the built-in `node:sqlite`; Node 24+ recommended)
 
 ```bash
 npm install
-cp .env.example .env        # then edit .env (see below)
+npx playwright install chromium   # one-time: the scraper drives a real browser
+cp .env.example .env              # then edit .env (see below)
 ```
 
 ### 1. Facebook cookies
@@ -101,6 +104,7 @@ to disable and scrape manually instead.
 | ----------------- | ------------------------------------------------ |
 | `npm run dev`     | Run the web server with live reload (`tsx watch`)|
 | `npm run scrape`  | One-shot scrape of the whole watchlist           |
+| `npm run sync`    | Incremental: scrape only newly-added sources, purge dropped ones |
 | `npm run migrate` | Create the SQLite schema                         |
 | `npm run build`   | Type-check and compile to `dist/`                |
 | `npm start`       | Run the compiled server from `dist/`             |
@@ -109,8 +113,8 @@ to disable and scrape manually instead.
 ## How it works
 
 ```
-scraper (facebook-event-scraper + your cookies)
-   └─ groups[] + organizers[]  ──▶  normalize  ──▶  SQLite (upsert by fbid)
+scraper (Playwright headless Chromium + your cookies)
+   └─ groups[] + organizers[]  ──▶  parse  ──▶  SQLite (upsert by fbid)
                                                        │
 web (Fastify)  GET /api/events?start&end  ◀──reads────┘
                GET /            → FullCalendar page (month + week)
@@ -122,7 +126,7 @@ and the archive keeps past events.
 
 ## Notes
 
-- Facebook periodically changes its internal payloads, which can break the
-  scraper; if a source suddenly returns zero events, update
-  `facebook-event-scraper` to the latest version.
+- Facebook periodically changes its page markup, which can break the scraper;
+  if a source suddenly returns zero events, the selectors in
+  `src/scraper/facebook.ts` likely need updating.
 - Runs locally only — no deployment is configured.

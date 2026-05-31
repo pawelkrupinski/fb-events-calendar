@@ -1,28 +1,67 @@
 import {
-  scrapeFbEvent,
-  scrapeFbEventList,
-  EventType,
-  type EventData,
-  type ShortEventData,
-} from "facebook-event-scraper";
+  chromium,
+  type Browser,
+  type BrowserContext,
+} from "playwright";
 import { fbCookies } from "../config.js";
 import type { AppEvent, SourceType } from "../models.js";
-import { normalizeEvent } from "./normalize.js";
 
 /**
- * Build the library's ScrapeOptions. The `cookies` option authenticates the
- * session so private group / account events are visible. Returns {} (public
- * scraping) when cookies are absent.
+ * Playwright-based scraper.
+ *
+ * The HTTP library `facebook-event-scraper` is blocked by Facebook (returns a
+ * 400 / login-wall to plain requests even with valid cookies). A real Chromium
+ * session with the same cookies renders the pages fine, so we drive a browser:
+ * open each source's events tab, collect the event links, then visit each event
+ * to extract details. Human-paced (sequential + jitter) to keep ban-risk low.
  */
-function scrapeOptions(): { cookies?: { c_user: string; xs: string } } {
-  const c = fbCookies();
-  return c ? { cookies: c } : {};
-}
+
+const USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+/** Max events fetched per source — bounds runtime + request volume. */
+const MAX_EVENTS_PER_SOURCE = 30;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Small random pause (human-paced) to avoid hammering Facebook. */
-const jitter = (min = 800, max = 2200) =>
+const jitter = (min = 700, max = 1800) =>
   sleep(min + Math.floor(Math.random() * (max - min)));
+
+// ── Browser session ─────────────────────────────────────────────────────────
+
+export interface BrowserSession {
+  browser: Browser;
+  context: BrowserContext;
+  close: () => Promise<void>;
+}
+
+/** Launch one headless Chromium with the FB session cookies injected. */
+export async function openSession(): Promise<BrowserSession> {
+  const browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({
+    userAgent: USER_AGENT,
+    viewport: { width: 1280, height: 900 },
+    locale: "en-US",
+  });
+  const c = fbCookies();
+  if (c) {
+    const base = { path: "/", httpOnly: false, secure: true } as const;
+    await context.addCookies([
+      { name: "c_user", value: c.c_user, domain: ".facebook.com", ...base },
+      { name: "xs", value: c.xs, domain: ".facebook.com", ...base },
+    ]);
+  }
+  return {
+    browser,
+    context,
+    close: async () => {
+      await browser.close();
+    },
+  };
+}
+
+// ── Result type ─────────────────────────────────────────────────────────────
 
 export interface SourceResult {
   source: string;
@@ -31,40 +70,217 @@ export interface SourceResult {
   errors: string[];
 }
 
+export interface EventStub {
+  id: string;
+  url: string;
+  name: string;
+}
+
+// ── Extraction helpers (run over page HTML) ──────────────────────────────────
+
+function decodeJsonString(s: string): string {
+  try {
+    return JSON.parse(`"${s}"`);
+  } catch {
+    return s;
+  }
+}
+
+function decodeHtml(s: string): string {
+  return s
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&#x27;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+}
+
+function metaContent(html: string, property: string): string | null {
+  const re = new RegExp(
+    `<meta[^>]+property="${property}"[^>]+content="([^"]*)"`,
+    "i",
+  );
+  const m = html.match(re);
+  return m ? decodeHtml(m[1]) : null;
+}
+
+function firstNumber(html: string, re: RegExp): number | null {
+  const m = html.match(re);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function firstString(html: string, re: RegExp): string | null {
+  const m = html.match(re);
+  return m ? decodeJsonString(m[1]) : null;
+}
+
 /**
- * Scrape upcoming + past events for one source (group / page / profile).
- * The list endpoint returns stubs (id/name/url only), so we fetch full detail
- * per event. Individual failures are collected, not thrown, so one bad event
- * doesn't abort the source.
+ * Pull event fields out of a rendered event page's HTML. The start timestamp is
+ * mandatory (an event with no time can't be placed on a calendar) — returns
+ * null when it can't be found.
+ */
+export function parseEventPage(
+  html: string,
+  docTitle: string,
+  stub: EventStub,
+  source: string,
+  sourceType: SourceType,
+  nowTs: number,
+): AppEvent | null {
+  const startTs = firstNumber(html, /"start_timestamp":(\d+)/);
+  if (!startTs) return null;
+
+  const endTs = firstNumber(html, /"end_timestamp":(\d+)/);
+
+  // On an event page the document <title> is the event name (og:title is often
+  // empty); fall back to og:title, then the list-stub text.
+  let title = (docTitle || metaContent(html, "og:title") || stub.name || "")
+    .replace(/\s*\|\s*Facebook\s*$/i, "")
+    .trim();
+  if (!title || title.toLowerCase() === "facebook") {
+    title = stub.name || "(untitled event)";
+  }
+
+  const cover = metaContent(html, "og:image");
+  const description = metaContent(html, "og:description");
+
+  // Location: try a few embedded-JSON shapes, newest first; default null.
+  const location =
+    firstString(html, /"one_line_address":"((?:[^"\\]|\\.)*)"/) ??
+    firstString(
+      html,
+      /"event_place":\{(?:[^{}]|\{[^{}]*\})*?"name":"((?:[^"\\]|\\.)*)"/,
+    ) ??
+    firstString(html, /"contextual_name":"((?:[^"\\]|\\.)*)"/);
+
+  const timezone = firstString(html, /"tz_display_name":"((?:[^"\\]|\\.)*)"/);
+
+  const attendees =
+    firstNumber(html, /"event_connected_users_public_guest_count":\{"count":(\d+)/) ??
+    firstNumber(html, /"going_count":(\d+)/);
+
+  return {
+    fbid: stub.id,
+    title,
+    startTs,
+    endTs: endTs ?? null,
+    timezone: timezone ?? null,
+    location: location ?? null,
+    description: description ?? null,
+    url: stub.url,
+    coverUrl: cover ?? null,
+    source,
+    sourceType,
+    attendees: attendees ?? null,
+    scrapedAt: nowTs,
+  };
+}
+
+// ── Per-source scrape ────────────────────────────────────────────────────────
+
+/** Normalize a source URL to its events tab. */
+export function eventsUrl(source: string): string {
+  const base = source.replace(/\/+$/, "");
+  return /\/events$/.test(base) ? base : `${base}/events`;
+}
+
+/**
+ * Scrape one source (group / page / profile) using the shared browser context:
+ * open the events tab, scroll to load cards, collect event links, then visit
+ * each event for full detail. Failures are collected, not thrown.
  */
 export async function scrapeSource(
+  context: BrowserContext,
   source: string,
   sourceType: SourceType,
   nowTs: number,
 ): Promise<SourceResult> {
-  const opts = scrapeOptions();
   const errors: string[] = [];
-  const stubs = new Map<string, ShortEventData>();
-
-  for (const type of [EventType.Upcoming, EventType.Past]) {
-    try {
-      const list = await scrapeFbEventList(source, type, opts);
-      for (const item of list) stubs.set(item.id, item);
-    } catch (err) {
-      errors.push(`list(${EventType[type]}): ${(err as Error).message}`);
-    }
-    await jitter();
-  }
-
   const events: AppEvent[] = [];
-  for (const stub of stubs.values()) {
-    try {
-      const detail: EventData = await scrapeFbEvent(stub.url, opts);
-      events.push(normalizeEvent(detail, source, sourceType, nowTs));
-    } catch (err) {
-      errors.push(`event(${stub.id}): ${(err as Error).message}`);
+  const page = await context.newPage();
+
+  try {
+    await page.goto(eventsUrl(source), {
+      waitUntil: "domcontentloaded",
+      timeout: 45000,
+    });
+    await page.waitForTimeout(1500);
+
+    // Lazy-loaded list: scroll until the event-link count stabilizes.
+    let stable = 0;
+    let last = 0;
+    for (let i = 0; i < 15 && stable < 3; i++) {
+      await page.mouse.wheel(0, 4000);
+      await page.waitForTimeout(1000);
+      const count = await page.evaluate(
+        () => document.querySelectorAll('a[href*="/events/"]').length,
+      );
+      if (count === last) stable++;
+      else {
+        stable = 0;
+        last = count;
+      }
     }
-    await jitter();
+
+    const stubs: EventStub[] = await page.evaluate(() => {
+      const out = new Map<string, { id: string; url: string; name: string }>();
+      const anchors = Array.from(
+        document.querySelectorAll<HTMLAnchorElement>('a[href*="/events/"]'),
+      );
+      for (const a of anchors) {
+        const m = a.href.match(/\/events\/(\d{6,})/);
+        if (!m) continue;
+        const id = m[1];
+        if (!out.has(id)) {
+          out.set(id, {
+            id,
+            url: `https://www.facebook.com/events/${id}/`,
+            name: (a.textContent || "").trim(),
+          });
+        }
+      }
+      return Array.from(out.values());
+    });
+
+    if (stubs.length === 0) {
+      errors.push("no event links found (group may have none, or markup changed)");
+    }
+
+    const capped = stubs.slice(0, MAX_EVENTS_PER_SOURCE);
+    if (stubs.length > capped.length) {
+      errors.push(`capped at ${MAX_EVENTS_PER_SOURCE} of ${stubs.length} events`);
+    }
+
+    for (const stub of capped) {
+      await jitter();
+      try {
+        await page.goto(stub.url, {
+          waitUntil: "domcontentloaded",
+          timeout: 30000,
+        });
+        const html = await page.content();
+        const docTitle = await page.title();
+        const ev = parseEventPage(
+          html,
+          docTitle,
+          stub,
+          source,
+          sourceType,
+          nowTs,
+        );
+        if (ev) events.push(ev);
+        else errors.push(`event(${stub.id}): no start time found`);
+      } catch (err) {
+        errors.push(`event(${stub.id}): ${(err as Error).message}`);
+      }
+    }
+  } catch (err) {
+    errors.push(`load: ${(err as Error).message}`);
+  } finally {
+    await page.close();
   }
 
   return { source, sourceType, events, errors };

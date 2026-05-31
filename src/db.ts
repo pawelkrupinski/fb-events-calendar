@@ -109,6 +109,33 @@ export function countEvents(): number {
   return row.n;
 }
 
+/** Distinct `source` values currently present in the events table. */
+export function distinctSources(): string[] {
+  const d = getDb();
+  const rows = d
+    .prepare(`SELECT DISTINCT source FROM events`)
+    .all() as unknown as Array<{ source: string }>;
+  return rows.map((r) => r.source);
+}
+
+/**
+ * Delete every event whose `source` is NOT in `keep`. Used to purge events
+ * from groups/organizers removed from the watchlist. Returns rows deleted.
+ */
+export function purgeSourcesNotIn(keep: string[]): number {
+  const d = getDb();
+  const existing = distinctSources();
+  const drop = existing.filter((s) => !keep.includes(s));
+  if (drop.length === 0) return 0;
+  const placeholders = drop.map((_, i) => `:s${i}`).join(", ");
+  const params: Record<string, string> = {};
+  drop.forEach((s, i) => (params[`s${i}`] = s));
+  const info = d
+    .prepare(`DELETE FROM events WHERE source IN (${placeholders})`)
+    .run(params);
+  return Number(info.changes);
+}
+
 /** Close the connection (used by tests/CLI to flush cleanly). */
 export function closeDb(): void {
   if (db) {
