@@ -11,8 +11,8 @@ import {
   distinctSources,
   purgeSourcesNotIn,
 } from "../db.js";
-import type { AppEvent, SourceType } from "../models.js";
-import { openSession, scrapeSource } from "./facebook.js";
+import type { SourceType } from "../models.js";
+import { openSession, scrapeSource, sourcePause } from "./facebook.js";
 
 interface Source {
   url: string;
@@ -32,22 +32,42 @@ function watchlistSources(): Source[] {
  * Scrape the given sources and upsert their events. Returns events upserted.
  * Opens ONE shared browser session for the whole batch (cheaper + keeps the
  * logged-in session warm across sources).
+ *
+ * Each source is upserted IMMEDIATELY after it's scraped, so progress is never
+ * lost if the run is interrupted or Facebook starts throttling mid-batch. When
+ * two sources in a row come back throttled (events listed but none parseable),
+ * we stop early rather than keep hammering Facebook — the next cron run picks up
+ * where this one left off.
  */
 async function scrapeAndStore(sources: Source[]): Promise<number> {
   const nowTs = Math.floor(Date.now() / 1000);
-  const all: AppEvent[] = [];
+  let total = 0;
+  let throttledStreak = 0;
   const session = await openSession();
   try {
-    for (const { url, type } of sources) {
+    for (let i = 0; i < sources.length; i++) {
+      const { url, type } = sources[i];
       const res = await scrapeSource(session.context, url, type, nowTs);
       console.log(`  • [${type}] ${url} → ${res.events.length} event(s)`);
       for (const e of res.errors) console.warn(`      ! ${e}`);
-      all.push(...res.events);
+
+      // Persist this source's events right away.
+      total += upsertEvents(res.events);
+
+      throttledStreak = res.throttled ? throttledStreak + 1 : 0;
+      if (throttledStreak >= 2) {
+        console.warn(
+          "⚠ Facebook appears to be throttling (2 sources in a row returned " +
+            "no parseable events). Stopping early; the next run will continue.",
+        );
+        break;
+      }
+      if (i < sources.length - 1) await sourcePause();
     }
   } finally {
     await session.close();
   }
-  return upsertEvents(all);
+  return total;
 }
 
 /**

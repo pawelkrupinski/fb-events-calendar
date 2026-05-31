@@ -94,4 +94,16 @@ describe("parseEventPage", () => {
     const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
     expect(e.attendees).toBe(7);
   });
+
+  it("strips the FB unread-count badge prefix like '(6) '", () => {
+    const h = `{"start_timestamp":1700000000}`;
+    const e = parseEventPage(h, "(6) Poznańskie Halloween | Facebook", stub, "s", "group", 1)!;
+    expect(e.title).toBe("Poznańskie Halloween");
+  });
+
+  it("reads cover from the triple-nested cover_photo.viewer_image", () => {
+    const h = `{"start_timestamp":1700000000}{"cover_photo":{"photo":{"viewer_image":{"height":1,"width":2,"uri":"https:\\/\\/img\\/c.jpg"}}}}`;
+    const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
+    expect(e.coverUrl).toBe("https://img/c.jpg");
+  });
 });

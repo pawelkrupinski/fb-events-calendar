@@ -20,12 +20,21 @@ const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
-/** Max events fetched per source — bounds runtime + request volume. */
-const MAX_EVENTS_PER_SOURCE = 30;
+/**
+ * Max events fetched per source. Each event is a separate page visit, and
+ * Facebook starts throttling after a few dozen, so keep this modest — a
+ * calendar mostly cares about upcoming events, and repeated cron runs fill in
+ * the rest over time.
+ */
+const MAX_EVENTS_PER_SOURCE = 15;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-/** Small random pause (human-paced) to avoid hammering Facebook. */
-const jitter = (min = 700, max = 1800) =>
+/** Random pause (human-paced) to avoid hammering Facebook. */
+const jitter = (min = 1200, max = 3000) =>
+  sleep(min + Math.floor(Math.random() * (max - min)));
+
+/** Longer pause between sources to spread the load. */
+export const sourcePause = (min = 3000, max = 6000) =>
   sleep(min + Math.floor(Math.random() * (max - min)));
 
 // ── Browser session ─────────────────────────────────────────────────────────
@@ -68,6 +77,12 @@ export interface SourceResult {
   sourceType: SourceType;
   events: AppEvent[];
   errors: string[];
+  /**
+   * True when the source clearly listed events (≥3 links) but none of the
+   * event pages yielded a usable start time — the signature of Facebook
+   * throttling the per-event detail fetches. The caller uses this to back off.
+   */
+  throttled: boolean;
 }
 
 export interface EventStub {
@@ -136,21 +151,25 @@ export function parseEventPage(
   const endTs = firstNumber(html, /"end_timestamp":(\d+)/);
 
   // On an event page the document <title> is the event name (og:title is often
-  // empty); fall back to og:title, then the list-stub text.
+  // empty); fall back to og:title, then the list-stub text. FB prepends an
+  // unread-notification badge like "(6) " and appends " | Facebook" — strip both.
   let title = (docTitle || metaContent(html, "og:title") || stub.name || "")
     .replace(/\s*\|\s*Facebook\s*$/i, "")
+    .replace(/^\(\d+\)\s*/, "")
     .trim();
   if (!title || title.toLowerCase() === "facebook") {
-    title = stub.name || "(untitled event)";
+    title = (stub.name || "(untitled event)").replace(/^\(\d+\)\s*/, "");
   }
 
   // FB serves a JS shell with NO og:* meta tags, so read the embedded JSON.
-  // Cover image: cover_photo → viewer_image.uri, else og:image as a fallback.
+  // Cover lives under cover_photo.photo.viewer_image (triple-nested), so match
+  // the innermost object directly rather than trying to balance braces:
+  // "viewer_image":{"height":..,"width":..,"uri":".."}. Fall back to a plain
+  // "image":{"uri":..} and finally og:image.
   const cover =
-    firstString(
-      html,
-      /"cover_photo":\{(?:[^{}]|\{[^{}]*\})*?"uri":"((?:[^"\\]|\\.)*)"/,
-    ) ?? metaContent(html, "og:image");
+    firstString(html, /"viewer_image":\{[^{}]*?"uri":"((?:[^"\\]|\\.)*)"/) ??
+    firstString(html, /"image":\{"uri":"((?:[^"\\]|\\.)*)"/) ??
+    metaContent(html, "og:image");
 
   // Description lives in event_description.text (may contain \n escapes).
   const description =
@@ -268,6 +287,7 @@ export async function scrapeSource(
       errors.push(`capped at ${MAX_EVENTS_PER_SOURCE} of ${stubs.length} events`);
     }
 
+    let consecutiveFails = 0;
     for (const stub of capped) {
       await jitter();
       try {
@@ -285,17 +305,32 @@ export async function scrapeSource(
           sourceType,
           nowTs,
         );
-        if (ev) events.push(ev);
-        else errors.push(`event(${stub.id}): no start time found`);
+        if (ev) {
+          events.push(ev);
+          consecutiveFails = 0;
+        } else {
+          errors.push(`event(${stub.id}): no start time found`);
+          consecutiveFails++;
+        }
       } catch (err) {
         errors.push(`event(${stub.id}): ${(err as Error).message}`);
+        consecutiveFails++;
+      }
+      // Bail out of this source once it's clearly being throttled — no point
+      // visiting more event pages that will all come back stripped.
+      if (consecutiveFails >= 5) {
+        errors.push("aborting source after 5 consecutive failures (throttled?)");
+        break;
       }
     }
+
+    // Throttle signal: the list clearly had events but none parsed.
+    const throttled = stubs.length >= 3 && events.length === 0;
+    return { source, sourceType, events, errors, throttled };
   } catch (err) {
     errors.push(`load: ${(err as Error).message}`);
+    return { source, sourceType, events, errors, throttled: false };
   } finally {
     await page.close();
   }
-
-  return { source, sourceType, events, errors };
 }
