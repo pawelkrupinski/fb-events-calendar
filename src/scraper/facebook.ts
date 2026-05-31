@@ -144,8 +144,18 @@ export function parseEventPage(
     title = stub.name || "(untitled event)";
   }
 
-  const cover = metaContent(html, "og:image");
-  const description = metaContent(html, "og:description");
+  // FB serves a JS shell with NO og:* meta tags, so read the embedded JSON.
+  // Cover image: cover_photo → viewer_image.uri, else og:image as a fallback.
+  const cover =
+    firstString(
+      html,
+      /"cover_photo":\{(?:[^{}]|\{[^{}]*\})*?"uri":"((?:[^"\\]|\\.)*)"/,
+    ) ?? metaContent(html, "og:image");
+
+  // Description lives in event_description.text (may contain \n escapes).
+  const description =
+    firstString(html, /"event_description":\{"text":"((?:[^"\\]|\\.)*)"/) ??
+    metaContent(html, "og:description");
 
   // Location: try a few embedded-JSON shapes, newest first; default null.
   const location =
@@ -158,9 +168,13 @@ export function parseEventPage(
 
   const timezone = firstString(html, /"tz_display_name":"((?:[^"\\]|\\.)*)"/);
 
+  // Attendance: prefer the combined connected-users count, then going, then
+  // interested. FB exposes these as "event_connected_users":{"count":N},
+  // "going_count":N and "interested_users_count":N.
   const attendees =
-    firstNumber(html, /"event_connected_users_public_guest_count":\{"count":(\d+)/) ??
-    firstNumber(html, /"going_count":(\d+)/);
+    firstNumber(html, /"event_connected_users":\{"count":(\d+)/) ??
+    firstNumber(html, /"going_count":(\d+)/) ??
+    firstNumber(html, /"interested_users_count":(\d+)/);
 
   return {
     fbid: stub.id,

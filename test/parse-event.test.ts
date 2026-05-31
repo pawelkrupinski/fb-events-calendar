@@ -68,4 +68,30 @@ describe("parseEventPage", () => {
     expect(e.endTs).toBeNull();
     expect(e.sourceType).toBe("organizer");
   });
+
+  it("reads cover, description, timezone and attendees from embedded JSON", () => {
+    // The real FB shapes (no og:* tags on the JS shell).
+    const h = [
+      `<title>JSON Event | Facebook</title>`,
+      `{"start_timestamp":1700000000}`,
+      `{"tz_display_name":"UTC+02"}`,
+      `{"one_line_address":"ulica Kr\\u00f3tka 2, Pozna\\u0144"}`,
+      `{"cover_photo":{"photo":{"viewer_image":{"height":600,"width":900,"uri":"https:\\/\\/img\\/cover.jpg"}}}}`,
+      `{"event_description":{"text":"Opis wydarzenia \\u2014 zapraszamy"}}`,
+      `{"interested_users_count":28}`,
+      `{"event_connected_users":{"count":15}}`,
+    ].join("");
+    const e = parseEventPage(h, "JSON Event | Facebook", stub, "s", "group", 1)!;
+    expect(e.coverUrl).toBe("https://img/cover.jpg");
+    expect(e.description).toBe("Opis wydarzenia — zapraszamy");
+    expect(e.timezone).toBe("UTC+02");
+    expect(e.location).toBe("ulica Krótka 2, Poznań");
+    expect(e.attendees).toBe(15); // prefers connected-users over interested
+  });
+
+  it("falls back to interested_users_count for attendees", () => {
+    const h = `<title>T</title>{"start_timestamp":1700000000}{"interested_users_count":7}`;
+    const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
+    expect(e.attendees).toBe(7);
+  });
 });
