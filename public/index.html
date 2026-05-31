@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FB Events Calendar</title>
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/index.global.min.css"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>FB Events</h1>
+      <div class="legend">
+        <span class="dot dot-group"></span> Group
+        <span class="dot dot-organizer"></span> Organizer
+      </div>
+    </header>
+
+    <main>
+      <div id="calendar"></div>
+    </main>
+
+    <!-- Event detail modal -->
+    <div id="event-modal" class="modal hidden">
+      <div class="modal-card">
+        <button class="modal-close" aria-label="Close">&times;</button>
+        <img id="event-cover" class="event-cover hidden" alt="" />
+        <h2 id="event-title"></h2>
+        <p id="event-when" class="event-meta"></p>
+        <p id="event-where" class="event-meta"></p>
+        <p id="event-attendees" class="event-meta"></p>
+        <p id="event-source" class="event-meta event-source"></p>
+        <p id="event-desc" class="event-desc"></p>
+        <a id="event-link" class="event-link" target="_blank" rel="noopener"
+          >Open on Facebook ↗</a
+        >
+      </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/index.global.min.js"></script>
+    <script src="/calendar.js"></script>
+  </body>
+</html>

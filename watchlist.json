@@ -1,0 +1,9 @@
+{
+  "_comment": "Facebook sources to scrape events from. Use full URLs or bare IDs/usernames. groups = FB groups you belong to (events tab). organizers = pages or profiles that host events you want to follow. Remove the EXAMPLE_ placeholders.",
+  "groups": [
+    "https://www.facebook.com/groups/EXAMPLE_GROUP_ID"
+  ],
+  "organizers": [
+    "https://www.facebook.com/EXAMPLE_PAGE"
+  ]
+}
