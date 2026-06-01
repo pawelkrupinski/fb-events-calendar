@@ -15,6 +15,13 @@ export const ROOT = resolve(__dirname, "..");
 const envSchema = z.object({
   FB_C_USER: z.string().default(""),
   FB_XS: z.string().default(""),
+  // Optional extra session cookies. Facebook increasingly ties session
+  // validity to the `datr` device cookie, so a session with only c_user + xs
+  // may be rejected as logged-out; supplying datr (and sometimes sb/fr) makes
+  // it stick. All optional — grab them from the same logged-in browser.
+  FB_DATR: z.string().default(""),
+  FB_SB: z.string().default(""),
+  FB_FR: z.string().default(""),
   DB_PATH: z.string().default("./data/events.db"),
   PORT: z.coerce.number().int().positive().default(9000),
   HOST: z.string().default("127.0.0.1"),
@@ -33,14 +40,28 @@ export const config = {
   dbPath: resolve(ROOT, parsedEnv.DB_PATH),
 };
 
+export interface FbCookies {
+  c_user: string;
+  xs: string;
+  datr?: string;
+  sb?: string;
+  fr?: string;
+}
+
 /**
- * Facebook auth cookies for the scraper. The library accepts a cookie object
- * via its `cookies` option; when both are blank we return undefined so
- * public-only scraping still works.
+ * Facebook auth cookies for the scraper. c_user + xs are required; datr/sb/fr
+ * are injected when present. When the required pair is blank we return
+ * undefined so public-only scraping still works.
  */
-export function fbCookies(): { c_user: string; xs: string } | undefined {
+export function fbCookies(): FbCookies | undefined {
   if (!config.FB_C_USER || !config.FB_XS) return undefined;
-  return { c_user: config.FB_C_USER, xs: config.FB_XS };
+  return {
+    c_user: config.FB_C_USER,
+    xs: config.FB_XS,
+    ...(config.FB_DATR ? { datr: config.FB_DATR } : {}),
+    ...(config.FB_SB ? { sb: config.FB_SB } : {}),
+    ...(config.FB_FR ? { fr: config.FB_FR } : {}),
+  };
 }
 
 // ── Watchlist ──────────────────────────────────────────────────────────────────
