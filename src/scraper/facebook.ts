@@ -64,6 +64,16 @@ export async function openSession(): Promise<BrowserSession> {
     viewport: { width: 1280, height: 900 },
     locale: "en-US",
   });
+  // tsx/esbuild's keepNames transform wraps named inner functions in our
+  // page.evaluate bodies with a __name(fn, "name") helper. That helper only
+  // exists in the bundler's scope, not the browser's, so any evaluate that
+  // declares a named inner function throws "ReferenceError: __name is not
+  // defined" once Playwright serializes it into the page. Shim it as identity
+  // for every page in this context. Passed as a string so esbuild doesn't
+  // transform the shim itself (which would reintroduce the reference).
+  await context.addInitScript({
+    content: "globalThis.__name = globalThis.__name || ((fn) => fn);",
+  });
   const c = fbCookies();
   if (c) {
     const base = { path: "/", httpOnly: false, secure: true } as const;
