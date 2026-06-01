@@ -7,6 +7,7 @@ const COLORS = {
 };
 
 const LS_KEY = "fbcal.disabledSources"; // store the DISABLED set (empty = all on)
+const LS_TAGS = "fbcal.selectedTags"; // store the SELECTED tags (empty = all on)
 const LS_HIDE_LONG = "fbcal.hideLong"; // hide events spanning more than 3 days
 const LS_DARK = "fbcal.dark"; // dark mode toggle
 const MAX_EVENT_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
@@ -133,6 +134,8 @@ const DAY_NAMES = ["Niedz.", "Pon.", "Wt.", "Śr.", "Czw.", "Pt.", "Sob."];
 // ── Group filter ──────────────────────────────────────────────────────────────
 /** Sources the user has switched OFF. Persisted so the choice survives reloads. */
 const disabled = new Set(loadDisabled());
+/** Tags the user has switched ON. Empty = no tag filtering (show all). */
+const selectedTags = new Set(loadSelectedTags());
 /** Whether to hide events spanning more than 3 days. */
 let hideLong = localStorage.getItem(LS_HIDE_LONG) === "1";
 /** source URL → friendly label, for the event body. */
@@ -147,6 +150,83 @@ function loadDisabled() {
 }
 function saveDisabled() {
   localStorage.setItem(LS_KEY, JSON.stringify([...disabled]));
+}
+
+function loadSelectedTags() {
+  try {
+    return JSON.parse(localStorage.getItem(LS_TAGS) || "[]");
+  } catch {
+    return [];
+  }
+}
+function saveSelectedTags() {
+  localStorage.setItem(LS_TAGS, JSON.stringify([...selectedTags]));
+}
+
+/** True if the event passes the current tag filter (none selected = all pass). */
+function matchesTags(ev) {
+  if (selectedTags.size === 0) return true;
+  const tags = ev.extendedProps.tags || [];
+  return tags.some((t) => selectedTags.has(t));
+}
+
+/**
+ * Build the tag-filter chips from /api/tags and wire the toggles. Hides the
+ * whole section when no tags exist yet. Chips use "include" semantics: with
+ * none selected nothing is filtered; selecting some shows only events carrying
+ * at least one selected tag.
+ */
+async function buildTagFilters(onChange) {
+  const section = document.getElementById("tag-filters");
+  const listEl = document.getElementById("tag-list");
+  const summaryEl = document.getElementById("tag-filters-summary");
+
+  let tags = [];
+  try {
+    const res = await fetch("/api/tags");
+    if (res.ok) tags = await res.json();
+  } catch {
+    /* leave empty */
+  }
+
+  if (tags.length === 0) {
+    section.classList.add("hidden");
+    return;
+  }
+  section.classList.remove("hidden");
+
+  // Drop selected tags that no longer exist.
+  const present = new Set(tags.map((t) => t.tag));
+  for (const t of [...selectedTags]) if (!present.has(t)) selectedTags.delete(t);
+  saveSelectedTags();
+
+  function syncSummary() {
+    summaryEl.textContent = selectedTags.size
+      ? `(${selectedTags.size} wybrane)`
+      : "(wszystkie)";
+  }
+
+  listEl.innerHTML = "";
+  for (const { tag, count } of tags) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "tag-chip";
+    chip.dataset.tag = tag;
+    chip.setAttribute("aria-pressed", String(selectedTags.has(tag)));
+    chip.classList.toggle("is-on", selectedTags.has(tag));
+    chip.innerHTML = `${escapeHtml(tag)} <span class="tag-chip-count">${count}</span>`;
+    chip.addEventListener("click", () => {
+      if (selectedTags.has(tag)) selectedTags.delete(tag);
+      else selectedTags.add(tag);
+      chip.classList.toggle("is-on", selectedTags.has(tag));
+      chip.setAttribute("aria-pressed", String(selectedTags.has(tag)));
+      saveSelectedTags();
+      syncSummary();
+      onChange();
+    });
+    listEl.appendChild(chip);
+  }
+  syncSummary();
 }
 
 /** Build the checkbox list from /api/sources and wire up the toggles. */
@@ -236,6 +316,12 @@ function detailBody(ev) {
       p.sourceType === "group" ? "Grupa" : "Organizator"
     }: ${escapeHtml(sourceLabel)}</p>`,
   );
+  if (p.tags && p.tags.length)
+    parts.push(
+      `<p class="event-tags">${p.tags
+        .map((t) => `<span class="event-tag">${escapeHtml(t)}</span>`)
+        .join("")}</p>`,
+    );
   if (p.description)
     parts.push(
       `<p class="event-desc">${escapeHtml(p.description)}</p>`,
@@ -354,6 +440,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const visible = data.filter(
         (ev) =>
           !disabled.has(ev.extendedProps.source) &&
+          matchesTags(ev) &&
           !(hideLong && isLongEvent(ev)),
       );
       calendar.clear();
@@ -396,15 +483,20 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Initial draw, then refetch whenever the group selection changes.
+  // Initial draw, then refetch whenever the group/tag selection changes.
   refresh();
   buildFilters(() => refresh());
+  buildTagFilters(() => refresh());
 
-  // Collapse/expand the filter panel.
-  const toggle = document.getElementById("filters-toggle");
-  const body = document.getElementById("filters-body");
-  toggle.addEventListener("click", () => {
-    const open = body.classList.toggle("collapsed");
-    toggle.setAttribute("aria-expanded", String(!open));
-  });
+  // Collapse/expand a filter panel by toggle/body element ids.
+  function wirePanelToggle(toggleId, bodyId) {
+    const toggle = document.getElementById(toggleId);
+    const body = document.getElementById(bodyId);
+    toggle.addEventListener("click", () => {
+      const open = body.classList.toggle("collapsed");
+      toggle.setAttribute("aria-expanded", String(!open));
+    });
+  }
+  wirePanelToggle("filters-toggle", "filters-body");
+  wirePanelToggle("tag-filters-toggle", "tag-filters-body");
 });

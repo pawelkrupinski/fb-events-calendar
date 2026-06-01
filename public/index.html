@@ -15,6 +15,7 @@
     <header class="topbar">
       <h1>Wydarzenia FB</h1>
       <div class="topbar-right">
+        <a class="topbar-link" href="/admin.html">⚙ Grupy i tagi</a>
         <label class="cal-check">
           <input type="checkbox" id="dark-mode" />
           Tryb ciemny
@@ -43,6 +44,26 @@
             <strong>Wszystkie grupy</strong>
           </label>
           <div id="filter-list" class="filter-list"></div>
+        </div>
+      </section>
+
+      <!-- Tag filter: chips, "include" semantics — none selected = show all. -->
+      <section
+        id="tag-filters"
+        class="filters tag-filters hidden"
+        aria-label="Filtruj wg tagu"
+      >
+        <div class="filters-head">
+          <button
+            id="tag-filters-toggle"
+            class="filters-toggle"
+            aria-expanded="true"
+          >
+            Tagi <span id="tag-filters-summary" class="filters-summary"></span>
+          </button>
+        </div>
+        <div id="tag-filters-body" class="filters-body">
+          <div id="tag-list" class="tag-list"></div>
         </div>
       </section>
 

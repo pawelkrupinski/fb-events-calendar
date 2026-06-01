@@ -1,0 +1,210 @@
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AppEvent } from "../src/models.js";
+
+// Throwaway DB so the test never touches the real events.db.
+const tmp = mkdtempSync(join(tmpdir(), "fbcal-srctags-"));
+process.env.DB_PATH = join(tmp, "test.db");
+
+const {
+  migrate,
+  upsertEvents,
+  closeDb,
+  listSources,
+  getSource,
+  upsertSource,
+  applyTagsToSource,
+  sourcesByStaleness,
+  markSourceScraped,
+  activeSources,
+} = await import("../src/db.js");
+const { getCalendarEvents, getSources, getTags } = await import(
+  "../src/web/events-api.js"
+);
+const {
+  saveSource,
+  removeSource,
+  applyTags,
+  adminListSources,
+  listSourceEvents,
+  saveEventTags,
+} = await import("../src/web/admin-api.js");
+
+const GROUP = "https://www.facebook.com/groups/dance/";
+const NOW = 1_900_000_000;
+const iso = (ts: number) => new Date(ts * 1000).toISOString();
+/** Window straddling NOW so getCalendarEvents surfaces the fixtures. */
+const inWindow = () => getCalendarEvents(iso(NOW - 86_400), iso(NOW + 86_400));
+
+function ev(overrides: Partial<AppEvent>): AppEvent {
+  return {
+    fbid: "x",
+    title: "Event",
+    startTs: NOW,
+    endTs: NOW + 3600,
+    timezone: "UTC",
+    location: null,
+    description: null,
+    url: null,
+    coverUrl: null,
+    source: GROUP,
+    sourceType: "group",
+    attendees: null,
+    scrapedAt: 1,
+    tags: [],
+    ...overrides,
+  };
+}
+
+beforeAll(() => {
+  migrate();
+  upsertEvents([
+    ev({ fbid: "e1" }),
+    ev({ fbid: "e2" }),
+    ev({ fbid: "e3", source: "https://www.facebook.com/groups/other/" }),
+  ]);
+});
+
+afterAll(() => {
+  closeDb();
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+describe("source CRUD", () => {
+  it("upserts and reads back a source with tags + active", () => {
+    upsertSource(GROUP, { type: "group", label: "Dance", tags: ["dance"] }, NOW);
+    const s = getSource(GROUP)!;
+    expect(s.label).toBe("Dance");
+    expect(s.tags).toEqual(["dance"]);
+    expect(s.active).toBe(true);
+  });
+
+  it("merges partial updates (toggling active keeps tags)", () => {
+    upsertSource(GROUP, { active: false }, NOW);
+    const s = getSource(GROUP)!;
+    expect(s.active).toBe(false);
+    expect(s.tags).toEqual(["dance"]); // unchanged
+  });
+});
+
+describe("tag application", () => {
+  it("applies group tags to all its events and surfaces them on the calendar", () => {
+    const inserted = applyTagsToSource(GROUP, ["dance", "social"]);
+    expect(inserted).toBe(4); // 2 events × 2 tags
+
+    const out = inWindow();
+    const e1 = out.find((e) => e.id === "e1")!;
+    expect(e1.extendedProps.tags.sort()).toEqual(["dance", "social"]);
+    // The other group's event is untouched.
+    const e3 = out.find((e) => e.id === "e3")!;
+    expect(e3.extendedProps.tags).toEqual([]);
+  });
+
+  it("re-applying is idempotent (union, no duplicate rows)", () => {
+    expect(applyTagsToSource(GROUP, ["dance"])).toBe(0);
+  });
+
+  it("getTags reports counts per tag", () => {
+    const tags = Object.fromEntries(getTags().map((t) => [t.tag, t.count]));
+    expect(tags.dance).toBe(2);
+    expect(tags.social).toBe(2);
+  });
+});
+
+describe("admin-api", () => {
+  it("normalizes URL + tags on save and rejects non-fb URLs", () => {
+    const saved = saveSource(
+      { url: "https://facebook.com/groups/Yoga?ref=x", tags: [" Yoga ", "yoga", ""] },
+      NOW,
+    );
+    expect(saved.url).toBe("https://www.facebook.com/groups/Yoga/");
+    expect(saved.tags).toEqual(["Yoga"]); // trimmed, deduped (case-insensitive), blanks dropped
+    expect(() => saveSource({ url: "https://evil.com/x" }, NOW)).toThrow();
+  });
+
+  it("applyTags via admin uses stored tags when none given", () => {
+    const r = applyTags({ url: GROUP });
+    expect(r.tags).toEqual(["dance"]); // GROUP's stored default tags
+    expect(r.applied).toBe(0); // already applied above
+  });
+
+  it("getSources lists DB sources with counts", () => {
+    const byUrl = Object.fromEntries(getSources().map((s) => [s.source, s]));
+    expect(byUrl[GROUP].count).toBe(2);
+    expect(byUrl[GROUP].tags).toEqual(["dance"]);
+  });
+
+  it("adminListSources includes active + derived display label", () => {
+    const yoga = adminListSources().find((s) =>
+      s.url.includes("/groups/Yoga/"),
+    )!;
+    expect(yoga.displayLabel).toBeTruthy();
+    expect(yoga.count).toBe(0);
+  });
+
+  it("listSourceEvents returns the source's events with their tags", () => {
+    const events = listSourceEvents({ url: GROUP });
+    expect(events.map((e) => e.fbid).sort()).toEqual(["e1", "e2"]);
+    expect(events[0].tags.sort()).toEqual(["dance", "social"]);
+    expect(typeof events[0].start).toBe("string"); // ISO
+  });
+
+  it("saveEventTags replaces just that event's tags (set semantics)", () => {
+    const r = saveEventTags({ fbid: "e1", tags: ["solo", " solo ", "lead"] });
+    expect(r.tags.sort()).toEqual(["lead", "solo"]); // deduped + trimmed
+    const byId = Object.fromEntries(
+      listSourceEvents({ url: GROUP }).map((e) => [e.fbid, e.tags.sort()]),
+    );
+    expect(byId.e1).toEqual(["lead", "solo"]); // replaced, dance/social gone
+    expect(byId.e2).toEqual(["dance", "social"]); // sibling untouched
+  });
+
+  it("deletes a source and its events", () => {
+    removeSource({ url: GROUP, withEvents: true });
+    expect(getSource(GROUP)).toBeNull();
+    expect(inWindow().some((e) => e.id === "e1")).toBe(false);
+    // event_tags for the deleted events are gone too.
+    expect(getTags().some((t) => t.tag === "social")).toBe(false);
+    expect(listSources().some((s) => s.url === GROUP)).toBe(false);
+  });
+});
+
+describe("least-recently-scraped ordering", () => {
+  const A = "https://www.facebook.com/groups/stale-a/";
+  const B = "https://www.facebook.com/groups/stale-b/";
+  const C = "https://www.facebook.com/groups/stale-c/";
+
+  it("orders never-scraped first, then ascending by last_scraped_at", () => {
+    for (const url of [A, B, C]) upsertSource(url, { type: "group" }, NOW);
+    // A scraped most recently, B earlier, C never.
+    markSourceScraped(A, 9000);
+    markSourceScraped(B, 5000);
+
+    const mine = [getSource(A)!, getSource(B)!, getSource(C)!];
+    const order = sourcesByStaleness(mine).map((s) => s.url);
+    expect(order).toEqual([C, B, A]); // 0 (never) < 5000 < 9000
+  });
+
+  it("markSourceScraped advances a source to the back on the next pass", () => {
+    markSourceScraped(C, 12_000); // C was the stalest; now it's the freshest
+    const mine = [getSource(A)!, getSource(B)!, getSource(C)!];
+    const order = sourcesByStaleness(mine).map((s) => s.url);
+    expect(order).toEqual([B, A, C]); // 5000 < 9000 < 12000
+  });
+
+  it("ties on last_scraped_at break by url", () => {
+    markSourceScraped(A, 7000);
+    markSourceScraped(B, 7000);
+    const order = sourcesByStaleness([getSource(B)!, getSource(A)!]).map(
+      (s) => s.url,
+    );
+    expect(order).toEqual([A, B]); // stable, alphabetical by url
+  });
+
+  it("activeSources carries lastScrapedAt for ordering whole-run", () => {
+    const a = activeSources().find((s) => s.url === A)!;
+    expect(a.lastScrapedAt).toBe(7000);
+  });
+});

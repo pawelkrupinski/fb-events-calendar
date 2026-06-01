@@ -272,6 +272,9 @@ export function parseEventPage(
     sourceType,
     attendees: attendees ?? null,
     scrapedAt: nowTs,
+    // Tags are materialized from the source's defaults after persistence, not
+    // parsed off the detail page.
+    tags: [],
   };
 }
 

@@ -268,6 +268,292 @@ main {
   text-align: center;
 }
 
+/* ── Topbar link to the admin page ──────────────────────────────────────── */
+.topbar-link {
+  font-size: 0.9rem;
+  color: var(--group);
+  text-decoration: none;
+  padding: 0.4rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  white-space: nowrap;
+}
+html.dark .topbar-link {
+  color: var(--ink);
+}
+.topbar-link:hover {
+  background: var(--bg);
+}
+
+/* ── Tag filter (chips) ─────────────────────────────────────────────────── */
+.tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.4rem;
+}
+
+.tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--ink);
+  padding: 0.3rem 0.65rem;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+.tag-chip:hover {
+  background: var(--bg);
+}
+.tag-chip.is-on {
+  background: var(--group);
+  border-color: var(--group);
+  color: #fff;
+}
+.tag-chip-count {
+  font-size: 0.72rem;
+  opacity: 0.8;
+}
+
+/* Tags inside the event detail popup. */
+.event-tags {
+  margin: 0.4rem 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+.event-tag {
+  font-size: 0.78rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.1rem 0.55rem;
+  color: var(--muted);
+}
+
+/* ── Admin page ─────────────────────────────────────────────────────────── */
+.admin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin-bottom: 1rem;
+}
+.admin-status {
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin-left: auto;
+}
+
+.add-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.9rem 1rem;
+  margin-bottom: 1.25rem;
+}
+.add-form input[type="text"],
+.add-form input[type="url"] {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.field {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 0.45rem 0.6rem;
+  font-size: 0.9rem;
+}
+
+.source-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.85rem 1rem;
+  margin-bottom: 0.75rem;
+}
+.source-head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+.source-type {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  color: #fff;
+}
+.source-type.group {
+  background: var(--group);
+}
+.source-type.organizer {
+  background: var(--organizer);
+}
+.source-title {
+  font-weight: 600;
+  flex: 1 1 200px;
+}
+.source-url {
+  color: var(--muted);
+  font-size: 0.8rem;
+  word-break: break-all;
+}
+.source-count {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.source-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: flex-start;
+  margin-top: 0.7rem;
+}
+.tag-editor {
+  flex: 1 1 320px;
+}
+.tag-editor-label {
+  font-size: 0.8rem;
+  color: var(--muted);
+  display: block;
+  margin-bottom: 0.3rem;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.4rem 0.5rem;
+  min-height: 2.4rem;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  background: var(--group);
+  color: #fff;
+  border-radius: 999px;
+  padding: 0.15rem 0.55rem;
+  font-size: 0.82rem;
+}
+.chip button {
+  background: none;
+  border: none;
+  color: #fff;
+  cursor: pointer;
+  font-size: 0.95rem;
+  line-height: 1;
+  padding: 0;
+}
+.chip-input {
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  flex: 1 1 80px;
+  min-width: 80px;
+  outline: none;
+  font-size: 0.85rem;
+}
+.source-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+.btn {
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--ink);
+  padding: 0.4rem 0.75rem;
+  font-size: 0.85rem;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.btn:hover {
+  background: var(--bg);
+}
+.btn-primary {
+  background: var(--group);
+  border-color: var(--group);
+  color: #fff;
+}
+.btn-danger {
+  color: #c0392b;
+  border-color: #e0b4ae;
+}
+html.dark .btn-danger {
+  color: #f0828c;
+  border-color: #5a3a3e;
+}
+.row-status {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+/* Unfolded per-event list under a source card. */
+.events-box {
+  margin-top: 0.7rem;
+  border-top: 1px dashed var(--border);
+  padding-top: 0.6rem;
+}
+.event-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  padding: 0.4rem 0.1rem;
+  border-bottom: 1px solid var(--border);
+}
+.event-row:last-child {
+  border-bottom: none;
+}
+.event-row-meta {
+  flex: 1 1 260px;
+  min-width: 0;
+  font-size: 0.88rem;
+}
+.event-row-date {
+  color: var(--muted);
+  font-size: 0.8rem;
+  white-space: nowrap;
+  margin-right: 0.4rem;
+}
+.event-row-title a {
+  color: var(--group);
+  text-decoration: none;
+}
+html.dark .event-row-title a {
+  color: var(--ink);
+}
+.event-row-title a:hover {
+  text-decoration: underline;
+}
+.chips.chips-sm {
+  flex: 1 1 280px;
+  min-height: 2rem;
+  padding: 0.25rem 0.4rem;
+}
+label.inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
 /* ── Calendar event text contrast ───────────────────────────────────────── */
 /* Events render as filled coloured bars (.toastui-calendar-weekday-event-block);
    the title sits on that bar. In light mode white reads well on the bar. */

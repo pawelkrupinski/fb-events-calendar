@@ -1,23 +1,49 @@
 import cron, { type ScheduledTask } from "node-cron";
 import { config } from "./config.js";
-import { runScrape } from "./scraper/run.js";
+import { runScrape, syncWatchlist } from "./scraper/run.js";
 
 let running = false;
 
-/** Guarded scrape — skips if a previous run is still in flight. */
-async function tick(): Promise<void> {
+/** Whether a scrape (cron or admin-triggered) is currently in flight. */
+export function isScraping(): boolean {
+  return running;
+}
+
+/**
+ * Run `fn` under the single in-process scrape lock, so cron ticks and
+ * admin-triggered syncs can never run a second browser session concurrently.
+ * Returns false (and skips) if a scrape is already running.
+ */
+async function guarded(label: string, fn: () => Promise<unknown>): Promise<boolean> {
   if (running) {
-    console.log("[cron] previous scrape still running; skipping tick");
-    return;
+    console.log(`[${label}] a scrape is already running; skipping`);
+    return false;
   }
   running = true;
   try {
-    await runScrape();
+    await fn();
   } catch (err) {
-    console.error("[cron] scrape failed:", err);
+    console.error(`[${label}] scrape failed:`, err);
   } finally {
     running = false;
   }
+  return true;
+}
+
+/** Guarded scrape — skips if a previous run is still in flight. */
+async function tick(): Promise<void> {
+  await guarded("cron", runScrape);
+}
+
+/**
+ * Kick off an incremental sync (scrape newly-added sources, purge dropped
+ * ones) in the background, sharing the cron lock. Returns whether it started
+ * (false = a scrape was already running). Does not wait for completion.
+ */
+export function triggerSync(): boolean {
+  if (running) return false;
+  void guarded("admin-sync", syncWatchlist);
+  return true;
 }
 
 /**

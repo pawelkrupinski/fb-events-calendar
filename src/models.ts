@@ -21,6 +21,52 @@ export interface AppEvent {
   attendees: number | null;
   /** When we last saw/updated this row (epoch seconds). */
   scrapedAt: number;
+  /** Tags on this event (from its group + any per-event edits). */
+  tags: string[];
+}
+
+/** A watchlist source (group/organizer) as stored in the `sources` table. */
+export interface Source {
+  url: string;
+  type: SourceType;
+  label: string | null;
+  /** The group's default tags, applied to its events. */
+  tags: string[];
+  /** Whether the scraper visits this source. */
+  active: boolean;
+  createdAt: number;
+  /** When the scraper last visited this source (epoch seconds; 0 = never). */
+  lastScrapedAt: number;
+}
+
+/** Raw `sources` column shape. */
+export interface SourceRow {
+  url: string;
+  type: string;
+  label: string | null;
+  tags: string; // JSON array
+  active: number; // 0 | 1
+  created_at: number;
+  last_scraped_at: number;
+}
+
+export function sourceFromRow(r: SourceRow): Source {
+  let tags: string[] = [];
+  try {
+    const parsed = JSON.parse(r.tags);
+    if (Array.isArray(parsed)) tags = parsed.filter((t) => typeof t === "string");
+  } catch {
+    /* malformed tags JSON — treat as none */
+  }
+  return {
+    url: r.url,
+    type: r.type === "organizer" ? "organizer" : "group",
+    label: r.label,
+    tags,
+    active: r.active !== 0,
+    createdAt: r.created_at,
+    lastScrapedAt: r.last_scraped_at ?? 0,
+  };
 }
 
 /** Raw column shape as stored in / read from SQLite. */
@@ -73,6 +119,8 @@ export function fromRow(r: EventRow): AppEvent {
     sourceType: r.source_type === "organizer" ? "organizer" : "group",
     attendees: r.attendees,
     scrapedAt: r.scraped_at,
+    // Tags live in event_tags, not the events row; populated by the query layer.
+    tags: [],
   };
 }
 
@@ -90,6 +138,7 @@ export interface CalendarEvent {
     sourceType: SourceType;
     attendees: number | null;
     coverUrl: string | null;
+    tags: string[];
   };
 }
 
@@ -107,6 +156,7 @@ export function toCalendarEvent(e: AppEvent): CalendarEvent {
       sourceType: e.sourceType,
       attendees: e.attendees,
       coverUrl: e.coverUrl,
+      tags: e.tags,
     },
   };
 }

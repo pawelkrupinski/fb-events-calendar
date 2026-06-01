@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="pl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Grupy i tagi — Wydarzenia FB</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>Grupy i tagi</h1>
+      <div class="topbar-right">
+        <a class="topbar-link" href="/">← Kalendarz</a>
+        <label class="cal-check">
+          <input type="checkbox" id="dark-mode" />
+          Tryb ciemny
+        </label>
+      </div>
+    </header>
+
+    <main>
+      <div class="admin-actions">
+        <button id="sync-btn" class="btn btn-primary">
+          Synchronizuj (pobierz nowe grupy)
+        </button>
+        <span id="status" class="admin-status"></span>
+      </div>
+
+      <!-- Add a new source. -->
+      <form id="add-form" class="add-form">
+        <input
+          type="url"
+          id="add-url"
+          class="field"
+          placeholder="https://www.facebook.com/groups/…"
+          required
+        />
+        <select id="add-type" class="field" aria-label="Typ">
+          <option value="group">Grupa</option>
+          <option value="organizer">Organizator</option>
+        </select>
+        <input
+          type="text"
+          id="add-label"
+          class="field"
+          placeholder="Nazwa (opcjonalnie)"
+        />
+        <input
+          type="text"
+          id="add-tags"
+          class="field"
+          placeholder="tagi, po przecinku"
+        />
+        <button type="submit" class="btn btn-primary">Dodaj</button>
+      </form>
+
+      <div id="sources"></div>
+    </main>
+
+    <script src="/admin.js"></script>
+  </body>
+</html>

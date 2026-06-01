@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { config } from "../config.js";
-import { loadWatchlist, fbCookies } from "../config.js";
+import { fbCookies } from "../config.js";
 import {
   migrate,
   upsertEvents,
@@ -13,23 +13,13 @@ import {
   knownEventIds,
   knownPastEventIds,
   recordPastEvents,
+  activeSources,
+  applyTagsToSource,
+  sourcesByStaleness,
+  markSourceScraped,
 } from "../db.js";
-import type { AppEvent, SourceType } from "../models.js";
+import type { AppEvent, Source } from "../models.js";
 import { openSession, scrapeSource, sourcePause, isLoggedIn } from "./facebook.js";
-
-interface Source {
-  url: string;
-  type: SourceType;
-}
-
-/** Flatten the watchlist into a typed source list. */
-function watchlistSources(): Source[] {
-  const watchlist = loadWatchlist();
-  return [
-    ...watchlist.groups.map((url) => ({ url, type: "group" as const })),
-    ...watchlist.organizers.map((url) => ({ url, type: "organizer" as const })),
-  ];
-}
 
 /**
  * How many sources to scrape at once. Each runs on its own page within the one
@@ -144,6 +134,9 @@ class BatchSink<T> {
  */
 async function scrapeAndStore(sources: Source[]): Promise<number> {
   const nowTs = Math.floor(Date.now() / 1000);
+  // Visit stalest sources first so coverage stays fair when a run is cut short
+  // by throttling — the groups skipped last time are the ones scraped next.
+  sources = sourcesByStaleness(sources);
   // Skip re-fetching events we already have, plus ones we previously fetched
   // and found already over — both are wasted detail-page loads (cheap repeat /
   // cron runs).
@@ -193,6 +186,11 @@ async function scrapeAndStore(sources: Source[]): Promise<number> {
       console.log(`  • [${type}] ${url} → ${res.events.length} event(s)`);
       for (const e of res.errors) console.warn(`      ! ${e}`);
 
+      // Stamp this source as just-scraped so the next run orders it last. A
+      // fresh per-source timestamp (not nowTs) keeps ordering fair within a run
+      // too: sources finished earlier read as staler than ones finished later.
+      markSourceScraped(url, Math.floor(Date.now() / 1000));
+
       // Events and past-event ids were already streamed to their sinks as they
       // were parsed, mid-scrape — nothing more to persist here.
 
@@ -217,6 +215,12 @@ async function scrapeAndStore(sources: Source[]): Promise<number> {
     total = await eventSink.close();
     await pastSink.close();
     await session.close();
+    // Now that every scraped event is persisted, materialize each source's
+    // default tags onto its events (union; new events inherit the group's tags).
+    let tagged = 0;
+    for (const s of sources)
+      if (s.tags.length) tagged += applyTagsToSource(s.url, s.tags);
+    if (tagged > 0) console.log(`✓ Applied ${tagged} group tag(s) to events.`);
   }
   return total;
 }
@@ -228,10 +232,10 @@ async function scrapeAndStore(sources: Source[]): Promise<number> {
  */
 export async function runScrape(): Promise<number> {
   migrate();
-  const sources = watchlistSources();
+  const sources = activeSources();
   if (sources.length === 0) {
     console.warn(
-      "⚠ Watchlist is empty (or only placeholders). Edit watchlist.json.",
+      "⚠ No active sources. Add groups/organizers on the /admin page.",
     );
     return 0;
   }
@@ -259,7 +263,7 @@ export async function syncWatchlist(): Promise<{
   purged: number;
 }> {
   migrate();
-  const sources = watchlistSources();
+  const sources = activeSources();
   const wanted = new Set(sources.map((s) => s.url));
   const have = new Set(distinctSources());
 
