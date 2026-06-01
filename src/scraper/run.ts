@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { config } from "../config.js";
-import { loadWatchlist } from "../config.js";
+import { loadWatchlist, fbCookies } from "../config.js";
 import {
   migrate,
   upsertEvents,
@@ -11,9 +11,11 @@ import {
   distinctSources,
   purgeSourcesNotIn,
   knownEventIds,
+  knownPastEventIds,
+  recordPastEvents,
 } from "../db.js";
-import type { SourceType } from "../models.js";
-import { openSession, scrapeSource, sourcePause } from "./facebook.js";
+import type { AppEvent, SourceType } from "../models.js";
+import { openSession, scrapeSource, sourcePause, isLoggedIn } from "./facebook.js";
 
 interface Source {
   url: string;
@@ -30,44 +32,190 @@ function watchlistSources(): Source[] {
 }
 
 /**
+ * How many sources to scrape at once. Each runs on its own page within the one
+ * shared (logged-in) browser context. Kept low to bound Facebook request rate
+ * and ban risk — raising this makes a run faster but more conspicuous.
+ */
+const SCRAPE_CONCURRENCY = 1;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Shared, concurrent sink that persists items in the background as they stream
+ * in. Every worker pushes items the instant it produces them; a background loop
+ * persists them in batches of {@link BatchSink.BATCH} via the `flush` function.
+ * This decouples persistence from per-source completion, so items gathered
+ * before a source aborts mid-loop (the 5-fail throttle bail) survive — the old
+ * per-source persist dropped everything a bailed source had collected.
+ *
+ * Pushes are plain Array.push and the flush fns (recordPastEvents / upsertEvents)
+ * are synchronous node:sqlite writes, so under single-threaded JS the background
+ * flush can't interleave with a worker mid-push. `flush` returns the number of
+ * rows newly persisted; close() reports the running total.
+ *
+ * Full batches flush as soon as they fill; a partial batch flushes once it's
+ * been buffered for {@link BatchSink.MAX_HOLD_MS} (so a slow trickle — e.g. a
+ * few kept events per source after dedup — still gets persisted and logged
+ * promptly rather than sitting until close()).
+ */
+class BatchSink<T> {
+  static readonly BATCH = 10;
+  static readonly MAX_HOLD_MS = 5000;
+  private readonly buf: T[] = [];
+  private stopped = false;
+  private persisted = 0;
+  private seen = 0; // items pushed (for the persistence log)
+  private lastFlush = Date.now();
+  private readonly loop: Promise<void>;
+
+  constructor(
+    private readonly label: string,
+    private readonly flush: (batch: T[]) => number,
+  ) {
+    this.loop = this.drain();
+  }
+
+  /** Queue an item; called from any worker the moment it's produced. */
+  push(item: T): void {
+    this.buf.push(item);
+    this.seen++;
+  }
+
+  /** Flush one batch and log what landed (and what's still buffered). */
+  private flushBatch(batch: T[]): void {
+    const newRows = this.flush(batch);
+    this.persisted += newRows;
+    this.lastFlush = Date.now();
+    console.log(
+      `    · ${new Date().toLocaleTimeString()} [persist:${this.label}] ` +
+        `flushed ${batch.length} (${newRows} new, ${this.persisted} persisted ` +
+        `so far, ${this.buf.length} buffered)`,
+    );
+  }
+
+  /**
+   * Background persister: flush full batches as they accumulate, plus any
+   * partial batch that's been buffered longer than MAX_HOLD_MS.
+   */
+  private async drain(): Promise<void> {
+    while (!this.stopped) {
+      while (this.buf.length >= BatchSink.BATCH) {
+        this.flushBatch(this.buf.splice(0, BatchSink.BATCH));
+      }
+      if (
+        this.buf.length > 0 &&
+        Date.now() - this.lastFlush >= BatchSink.MAX_HOLD_MS
+      ) {
+        this.flushBatch(this.buf.splice(0));
+      }
+      await sleep(250);
+    }
+  }
+
+  /** Stop the loop, persist the final partial batch, and return rows persisted. */
+  async close(): Promise<number> {
+    this.stopped = true;
+    await this.loop;
+    if (this.buf.length > 0) this.flushBatch(this.buf.splice(0));
+    console.log(
+      `    · ${new Date().toLocaleTimeString()} [persist:${this.label}] ` +
+        `done — ${this.persisted} new row(s) from ${this.seen} item(s) seen`,
+    );
+    return this.persisted;
+  }
+}
+
+/**
  * Scrape the given sources and upsert their events. Returns events upserted.
  * Opens ONE shared browser session for the whole batch (cheaper + keeps the
- * logged-in session warm across sources).
+ * logged-in session warm) and drives it with {@link SCRAPE_CONCURRENCY} workers
+ * pulling from a shared queue — each worker owns its own page.
  *
- * Each source is upserted IMMEDIATELY after it's scraped, so progress is never
- * lost if the run is interrupted or Facebook starts throttling mid-batch. When
- * two sources in a row come back throttled (events listed but none parseable),
- * we stop early rather than keep hammering Facebook — the next cron run picks up
- * where this one left off.
+ * Persistence streams continuously: each worker pushes parsed events and
+ * past-event ids into shared {@link BatchSink}s the moment it produces them, and
+ * a background loop persists every batch — so progress is never lost if the run
+ * is interrupted or Facebook starts throttling mid-batch, down to ids/events
+ * found before a source aborts mid-loop. DB writes are synchronous node:sqlite
+ * calls, so concurrent workers can't
+ * interleave a transaction. Once two sources come back throttled (events listed
+ * but none parseable), we stop pulling new work — in-flight sources finish, but
+ * no new ones start — rather than keep hammering Facebook; the next cron run
+ * picks up where this one left off.
  */
 async function scrapeAndStore(sources: Source[]): Promise<number> {
   const nowTs = Math.floor(Date.now() / 1000);
-  // Skip re-fetching events we already have (cheap repeat/cron runs).
-  const known = knownEventIds();
+  // Skip re-fetching events we already have, plus ones we previously fetched
+  // and found already over — both are wasted detail-page loads (cheap repeat /
+  // cron runs).
+  const known = new Set([...knownEventIds(), ...knownPastEventIds()]);
   let total = 0;
-  let throttledStreak = 0;
+  let throttledCount = 0;
+  let aborted = false;
+  let next = 0; // index of the next source to claim (shared across workers)
+  const eventSink = new BatchSink<AppEvent>("events", (batch) =>
+    upsertEvents(batch),
+  );
+  const pastSink = new BatchSink<string>("past", (batch) =>
+    recordPastEvents(batch, nowTs),
+  );
   const session = await openSession();
-  try {
-    for (let i = 0; i < sources.length; i++) {
+
+  // Fail fast if auth cookies are configured but the session is logged out (an
+  // expired FB_XS is the usual culprit) — otherwise every source quietly comes
+  // back empty and looks like the groups have no events.
+  if (fbCookies() && !(await isLoggedIn(session.context))) {
+    await session.close();
+    throw new Error(
+      "Facebook session is not logged in — FB_XS has likely expired. Refresh " +
+        "FB_C_USER/FB_XS (and optionally FB_DATR/FB_SB/FB_FR) in .env from a " +
+        "browser where you're logged in, then re-run.",
+    );
+  }
+
+  // One worker: claim the next source, scrape + persist it, repeat until the
+  // queue is drained or we've decided to stop. `next++`/counter mutations are
+  // synchronous, so single-threaded JS makes them race-free between awaits.
+  const worker = async (): Promise<void> => {
+    while (!aborted) {
+      const i = next++;
+      if (i >= sources.length) return;
       const { url, type } = sources[i];
-      const res = await scrapeSource(session.context, url, type, nowTs, known);
+
+      const res = await scrapeSource(
+        session.context,
+        url,
+        type,
+        nowTs,
+        known,
+        (id) => pastSink.push(id),
+        (ev) => eventSink.push(ev),
+      );
       console.log(`  • [${type}] ${url} → ${res.events.length} event(s)`);
       for (const e of res.errors) console.warn(`      ! ${e}`);
 
-      // Persist this source's events right away.
-      total += upsertEvents(res.events);
+      // Events and past-event ids were already streamed to their sinks as they
+      // were parsed, mid-scrape — nothing more to persist here.
 
-      throttledStreak = res.throttled ? throttledStreak + 1 : 0;
-      if (throttledStreak >= 2) {
+      if (res.throttled && ++throttledCount >= 2 && !aborted) {
+        aborted = true;
         console.warn(
-          "⚠ Facebook appears to be throttling (2 sources in a row returned " +
-            "no parseable events). Stopping early; the next run will continue.",
+          "⚠ Facebook appears to be throttling (2 sources returned no " +
+            "parseable events). Stopping early; the next run will continue.",
         );
-        break;
       }
-      if (i < sources.length - 1) await sourcePause();
+      // Pace requests; skip the pause if we're stopping or out of work.
+      if (!aborted && next < sources.length) await sourcePause();
     }
+  };
+
+  try {
+    const workers = Math.min(SCRAPE_CONCURRENCY, sources.length);
+    await Promise.all(Array.from({ length: workers }, () => worker()));
   } finally {
+    // Stop the persisters and flush their final partial batches. The event
+    // sink's running total is this function's return value.
+    total = await eventSink.close();
+    await pastSink.close();
     await session.close();
   }
   return total;

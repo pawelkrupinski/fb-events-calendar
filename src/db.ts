@@ -35,6 +35,15 @@ export function migrate(): void {
       scraped_at  INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_events_start ON events (start_ts);
+
+    -- Events we fetched and found already over. We don't store them as real
+    -- events (they'd never show on the calendar), but we remember their ids so
+    -- future runs skip the expensive detail fetch instead of re-discovering
+    -- they're in the past. Past events stay past, so these are never expired.
+    CREATE TABLE IF NOT EXISTS past_events (
+      fbid       TEXT PRIMARY KEY,
+      scraped_at INTEGER NOT NULL
+    );
   `);
 }
 
@@ -140,6 +149,42 @@ export function knownEventIds(): Set<string> {
     fbid: string;
   }>;
   return new Set(rows.map((r) => r.fbid));
+}
+
+/**
+ * fbids of events we previously fetched and found already over. Unioned with
+ * {@link knownEventIds} by the scraper so it skips re-fetching their detail
+ * pages — the whole point of remembering them.
+ */
+export function knownPastEventIds(): Set<string> {
+  const d = getDb();
+  const rows = d
+    .prepare(`SELECT fbid FROM past_events`)
+    .all() as unknown as Array<{ fbid: string }>;
+  return new Set(rows.map((r) => r.fbid));
+}
+
+/**
+ * Remember `ids` as past events so future runs skip them. INSERT OR IGNORE, so
+ * re-recording an already-known id is a no-op. Returns rows newly inserted.
+ */
+export function recordPastEvents(ids: string[], scrapedAt: number): number {
+  if (ids.length === 0) return 0;
+  const d = getDb();
+  const stmt = d.prepare(
+    `INSERT OR IGNORE INTO past_events (fbid, scraped_at) VALUES (:fbid, :scraped_at)`,
+  );
+  let inserted = 0;
+  d.exec("BEGIN");
+  try {
+    for (const fbid of ids)
+      inserted += Number(stmt.run({ fbid, scraped_at: scrapedAt }).changes);
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+  return inserted;
 }
 
 /**

@@ -29,6 +29,25 @@ const jitter = (min = 1200, max = 3000) =>
 export const sourcePause = (min = 3000, max = 6000) =>
   sleep(min + Math.floor(Math.random() * (max - min)));
 
+/**
+ * Real-time progress line. Tagged with the source and timestamped because the
+ * concurrent workers interleave output and the scroll/fetch steps are slow —
+ * the tag + clock make it clear which source is doing what, and that the run
+ * hasn't stalled during a long quiet stretch.
+ */
+function logStep(tag: string, msg: string): void {
+  console.log(`    · ${new Date().toLocaleTimeString()} [${tag}] ${msg}`);
+}
+
+/** Short, stable label for a source URL — the path after the FB host. */
+function sourceTag(source: string): string {
+  return (
+    source
+      .replace(/^https?:\/\/(www\.)?facebook\.com\//i, "")
+      .replace(/\/+$/, "") || source
+  );
+}
+
 // ── Browser session ─────────────────────────────────────────────────────────
 
 export interface BrowserSession {
@@ -48,10 +67,17 @@ export async function openSession(): Promise<BrowserSession> {
   const c = fbCookies();
   if (c) {
     const base = { path: "/", httpOnly: false, secure: true } as const;
-    await context.addCookies([
-      { name: "c_user", value: c.c_user, domain: ".facebook.com", ...base },
-      { name: "xs", value: c.xs, domain: ".facebook.com", ...base },
-    ]);
+    const mk = (name: string, value: string) => ({
+      name,
+      value,
+      domain: ".facebook.com",
+      ...base,
+    });
+    const cookies = [mk("c_user", c.c_user), mk("xs", c.xs)];
+    if (c.datr) cookies.push(mk("datr", c.datr));
+    if (c.sb) cookies.push(mk("sb", c.sb));
+    if (c.fr) cookies.push(mk("fr", c.fr));
+    await context.addCookies(cookies);
   }
   return {
     browser,
@@ -62,12 +88,47 @@ export async function openSession(): Promise<BrowserSession> {
   };
 }
 
+/**
+ * Verify the injected cookies actually produce a logged-in session. Facebook
+ * serves the email/password login form at the site root when logged out, so we
+ * load it once and check for that form. Cheap insurance: an expired `xs` cookie
+ * otherwise makes every source quietly return "no events" instead of failing.
+ */
+export async function isLoggedIn(context: BrowserContext): Promise<boolean> {
+  const page = await context.newPage();
+  try {
+    await page.goto("https://www.facebook.com/", {
+      waitUntil: "domcontentloaded",
+      timeout: 45000,
+    });
+    await page.waitForTimeout(1500);
+    const html = await page.content();
+    // The logged-out root renders the login form (password field); a logged-in
+    // session renders the feed shell with no such field.
+    return !/name="pass"/i.test(html);
+  } finally {
+    await page.close();
+  }
+}
+
 // ── Result type ─────────────────────────────────────────────────────────────
 
 export interface SourceResult {
   source: string;
   sourceType: SourceType;
+  /**
+   * Upcoming events parsed this run. Streamed to the caller's sink via the
+   * `onEvent` callback the instant each is parsed (so they're persisted even if
+   * this source aborts mid-loop); also returned here for per-source reporting.
+   */
   events: AppEvent[];
+  /**
+   * fbids of events fetched this run that turned out to be already over.
+   * Streamed to the caller's sink via the `onPast` callback the instant each is
+   * spotted (so they're persisted even if this source aborts mid-loop); also
+   * returned here for per-source reporting.
+   */
+  pastIds: string[];
   errors: string[];
   /**
    * True when the source clearly listed events (≥3 links) but none of the
@@ -221,15 +282,42 @@ export function feedUrl(source: string): string {
  * Extract unique Facebook event IDs from a page: navigate, scroll to trigger
  * lazy-loading, then scan the raw HTML (which catches event links embedded in
  * post bodies / JSON, not just rendered <a> anchors). `maxScrolls` bounds how
- * far we page through the feed. Returns id→name stubs (name is best-effort).
+ * far we page through the feed. `label` tags progress logs. Returns id→name
+ * stubs (name is best-effort).
  */
 async function collectEventIds(
   page: import("playwright").Page,
   url: string,
   maxScrolls: number,
+  label: string,
+  upcomingOnly = false,
 ): Promise<Map<string, EventStub>> {
+  logStep(label, `loading ${url}`);
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
   await page.waitForTimeout(2000);
+
+  // The events tab renders an "Upcoming events" section followed by a
+  // "Past events" one. We only want the former. FB loads all upcoming cards
+  // before the "Past events" heading appears, so finding that heading both
+  // (a) lets us stop scrolling early and (b) marks the cut-off for collection.
+  // Matches FB's English + Polish labels; tolerant since failing to find it
+  // just falls back to the old collect-everything behavior (the downstream
+  // date filter still drops past events from the output either way).
+  const reachedPastHeading = () =>
+    page.evaluate(() => {
+      const isPast = (t: string) =>
+        t.length > 0 &&
+        t.length <= 40 &&
+        (t.startsWith("past event") ||
+          t.includes("minione") ||
+          t.includes("przeszło"));
+      for (const el of Array.from(
+        document.querySelectorAll<HTMLElement>("h1,h2,h3,h4,span,div"),
+      )) {
+        if (isPast((el.textContent || "").trim().toLowerCase())) return true;
+      }
+      return false;
+    });
 
   const countLinks = () =>
     page.evaluate(
@@ -268,34 +356,84 @@ async function collectEventIds(
   // further results behind the button.
   let stable = 0;
   let last = 0;
-  for (let i = 0; i < maxScrolls && stable < 5; i++) {
+  let i = 0;
+  for (; i < maxScrolls && stable < 5; i++) {
     await page.mouse.wheel(0, 5000);
     await page.waitForTimeout(800);
     const clicked = await clickSeeMore();
     if (clicked) await page.waitForTimeout(1500);
     const count = await countLinks();
+    // On the events tab, once the "Past events" heading is in the DOM, every
+    // upcoming card above it has loaded — stop here so we never page into past.
+    if (upcomingOnly && (await reachedPastHeading())) {
+      logStep(label, `reached "Past events" heading — stopping scroll`);
+      break;
+    }
     if (count === last && clicked === 0) stable++;
     else {
       stable = 0;
       last = count;
     }
+    // Heartbeat every few scrolls so a long scroll loop doesn't look frozen.
+    if ((i + 1) % 5 === 0)
+      logStep(label, `scrolling… (${i + 1}/${maxScrolls}, ${count} link(s))`);
   }
+  logStep(label, `done scrolling after ${i} scroll(s), ${last} link(s)`);
 
-  return page.evaluate(() => {
+  return page.evaluate((upcomingOnly) => {
     const out = new Map<string, { id: string; url: string; name: string }>();
+
+    // When restricting to upcoming events, find the "Past events" heading and
+    // treat it as a hard boundary: only DOM content that precedes it counts.
+    let boundary: HTMLElement | null = null;
+    if (upcomingOnly) {
+      const isPast = (t: string) =>
+        t.length > 0 &&
+        t.length <= 40 &&
+        (t.startsWith("past event") ||
+          t.includes("minione") ||
+          t.includes("przeszło"));
+      for (const el of Array.from(
+        document.querySelectorAll<HTMLElement>("h1,h2,h3,h4,span,div"),
+      )) {
+        if (isPast((el.textContent || "").trim().toLowerCase())) {
+          boundary = el;
+          break;
+        }
+      }
+    }
+    const precedesBoundary = (node: Node) =>
+      !boundary ||
+      (boundary.compareDocumentPosition(node) &
+        Node.DOCUMENT_POSITION_PRECEDING) !==
+        0;
+
     // Friendly names from rendered anchors, keyed by id.
     const names = new Map<string, string>();
     for (const a of Array.from(
       document.querySelectorAll<HTMLAnchorElement>('a[href*="/events/"]'),
     )) {
+      if (!precedesBoundary(a)) continue;
       const m = a.href.match(/\/events\/(\d{6,})/);
       const text = (a.textContent || "").trim();
       if (m && text && !names.has(m[1])) names.set(m[1], text);
     }
-    // All ids from the raw HTML (superset of the anchors above).
+    // All ids from the raw HTML (superset of the anchors above) — scoped to the
+    // content before the boundary so embedded/JSON links from the past section
+    // don't leak in.
+    let html: string;
+    if (boundary) {
+      const range = document.createRange();
+      range.setStart(document.body || document.documentElement, 0);
+      range.setEndBefore(boundary);
+      const holder = document.createElement("div");
+      holder.appendChild(range.cloneContents());
+      html = holder.innerHTML;
+    } else {
+      html = document.documentElement.innerHTML;
+    }
     const re = /\/events\/(\d{6,})/g;
     let m: RegExpExecArray | null;
-    const html = document.documentElement.innerHTML;
     while ((m = re.exec(html))) {
       const id = m[1];
       if (!out.has(id)) {
@@ -307,7 +445,7 @@ async function collectEventIds(
       }
     }
     return Array.from(out.values());
-  }).then((arr) => new Map(arr.map((s) => [s.id, s])));
+  }, upcomingOnly).then((arr) => new Map(arr.map((s) => [s.id, s])));
 }
 
 /**
@@ -321,11 +459,16 @@ export async function scrapeSource(
   sourceType: SourceType,
   nowTs: number,
   knownIds: Set<string> = new Set(),
+  onPast: (id: string) => void = () => {},
+  onEvent: (ev: AppEvent) => void = () => {},
 ): Promise<SourceResult> {
   const errors: string[] = [];
   const events: AppEvent[] = [];
+  const pastIds: string[] = [];
+  const tag = sourceTag(source);
   const page = await context.newPage();
 
+  logStep(tag, `▸ start (${sourceType})`);
   try {
     // Collect event links from BOTH the events tab AND the main feed/posts.
     // Aggregator groups post event links in the feed rather than (or as well
@@ -344,14 +487,16 @@ export async function scrapeSource(
     try {
       // Events tab can paginate behind many "See more" clicks (100+ events in
       // big aggregator groups), so allow plenty of pages.
-      merge(await collectEventIds(page, eventsUrl(source), 40));
+      merge(
+        await collectEventIds(page, eventsUrl(source), 40, `${tag} tab`, true),
+      );
     } catch (err) {
       errors.push(`events-tab: ${(err as Error).message}`);
     }
     const tabCount = stubMap.size;
 
     try {
-      merge(await collectEventIds(page, feedUrl(source), 30));
+      merge(await collectEventIds(page, feedUrl(source), 30, `${tag} feed`));
     } catch (err) {
       errors.push(`feed: ${(err as Error).message}`);
     }
@@ -368,13 +513,18 @@ export async function scrapeSource(
     // to re-visit the (expensive, throttle-prone) detail page. Fetch every
     // genuinely new event (no per-source cap).
     const knownCount = stubs.filter((s) => knownIds.has(s.id)).length;
-    if (knownCount > 0) errors.push(`${knownCount} already stored (skipped)`);
+    if (knownCount > 0) errors.push(`${knownCount} already known (skipped)`);
     const fresh = stubs.filter((s) => !knownIds.has(s.id));
+    logStep(
+      tag,
+      `${stubs.length} link(s) found, ${knownCount} known → fetching ${fresh.length} new event(s)`,
+    );
 
     let consecutiveFails = 0;
     let parsed = 0;
-    for (const stub of fresh) {
+    for (const [idx, stub] of fresh.entries()) {
       await jitter();
+      logStep(tag, `fetching event ${idx + 1}/${fresh.length} (${stub.id})…`);
       try {
         await page.goto(stub.url, {
           waitUntil: "domcontentloaded",
@@ -395,36 +545,46 @@ export async function scrapeSource(
           consecutiveFails = 0;
           // Skip events that have already ended (use end time when known,
           // otherwise the start time) — we only surface upcoming events.
+          // Remember the id so the next run won't re-fetch this detail page.
           if ((ev.endTs ?? ev.startTs) < nowTs) {
             errors.push(`event(${stub.id}): in the past, skipped`);
+            pastIds.push(stub.id);
+            onPast(stub.id); // stream to the shared sink right away
+            logStep(tag, `  ↳ "${ev.title}" is in the past, skipped`);
           } else {
             events.push(ev);
+            onEvent(ev); // stream to the shared sink right away
+            logStep(tag, `  ↳ "${ev.title}" ✓`);
           }
         } else {
           errors.push(`event(${stub.id}): no start time found`);
           consecutiveFails++;
+          logStep(tag, `  ↳ no start time found`);
         }
       } catch (err) {
         errors.push(`event(${stub.id}): ${(err as Error).message}`);
         consecutiveFails++;
+        logStep(tag, `  ↳ error: ${(err as Error).message}`);
       }
       // Bail out of this source once it's clearly being throttled — no point
       // visiting more event pages that will all come back stripped.
       if (consecutiveFails >= 5) {
         errors.push("aborting source after 5 consecutive failures (throttled?)");
+        logStep(tag, "aborting after 5 consecutive failures (throttled?)");
         break;
       }
     }
+    logStep(tag, `▪ done: ${events.length} new, ${pastIds.length} past`);
 
     // Throttle signal: we tried to fetch new events but every one came back
     // unparseable. Gauge on parse success, not kept events, so a source whose
     // events are all in the past (parsed fine, just filtered) isn't misread as
     // throttled. An all-known source (no fresh events) reads as done, not throttled.
     const throttled = fresh.length >= 3 && parsed === 0;
-    return { source, sourceType, events, errors, throttled };
+    return { source, sourceType, events, pastIds, errors, throttled };
   } catch (err) {
     errors.push(`load: ${(err as Error).message}`);
-    return { source, sourceType, events, errors, throttled: false };
+    return { source, sourceType, events, pastIds, errors, throttled: false };
   } finally {
     await page.close();
   }
