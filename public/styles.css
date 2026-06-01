@@ -8,6 +8,15 @@
   --border: #dddfe2;
 }
 
+html.dark {
+  --bg: #18191a;
+  --card: #242526;
+  --ink: #e4e6eb;
+  --muted: #b0b3b8;
+  --border: #3a3b3c;
+  color-scheme: dark;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -33,6 +42,12 @@ body {
 .topbar h1 {
   margin: 0;
   font-size: 1.25rem;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
 }
 
 .legend {
@@ -65,66 +80,80 @@ main {
 
 #calendar {
   background: var(--card);
-  padding: 1rem;
+  padding: 0.5rem;
   border-radius: 10px;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  height: 720px;
 }
 
-.fc .fc-event {
-  cursor: pointer;
-}
-
-/* ── Modal ──────────────────────────────────────────────────────────────── */
-.modal {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.5);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1rem;
-  z-index: 1000;
-}
-
-.modal.hidden,
 .hidden {
   display: none !important;
 }
 
-.modal-card {
-  background: var(--card);
-  border-radius: 12px;
-  max-width: 480px;
-  width: 100%;
-  max-height: 85vh;
-  overflow-y: auto;
-  padding: 1.25rem 1.5rem 1.5rem;
-  position: relative;
+/* ── Calendar toolbar (drives Toast UI's prev/next/today + view) ─────────── */
+.cal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+  flex-wrap: wrap;
 }
 
-.modal-close {
-  position: absolute;
-  top: 0.5rem;
-  right: 0.75rem;
-  border: none;
-  background: none;
-  font-size: 1.6rem;
-  line-height: 1;
-  cursor: pointer;
+.cal-nav,
+.cal-views {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.cal-check {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.85rem;
   color: var(--muted);
+  cursor: pointer;
+  margin-right: 0.4rem;
+  white-space: nowrap;
 }
 
+.cal-title {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 600;
+  flex: 1;
+  text-align: center;
+  min-width: 8rem;
+}
+
+.cal-btn {
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--ink);
+  padding: 0.4rem 0.75rem;
+  font-size: 0.9rem;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.cal-btn:hover {
+  background: var(--bg);
+}
+
+.cal-btn.is-active {
+  background: var(--group);
+  border-color: var(--group);
+  color: #fff;
+}
+
+/* ── Event detail popup body ────────────────────────────────────────────── */
 .event-cover {
   width: 100%;
   border-radius: 8px;
   margin-bottom: 0.75rem;
   object-fit: cover;
   max-height: 220px;
-}
-
-.modal-card h2 {
-  margin: 0.25rem 0 0.75rem;
-  font-size: 1.3rem;
 }
 
 .event-meta {
@@ -237,4 +266,78 @@ main {
   padding: 0 0.5rem;
   min-width: 1.5rem;
   text-align: center;
+}
+
+/* ── Calendar event text contrast ───────────────────────────────────────── */
+/* Events render as filled coloured bars (.toastui-calendar-weekday-event-block);
+   the title sits on that bar. In light mode white reads well on the bar. */
+.toastui-calendar-weekday-event-title,
+.toastui-calendar-month-more-list .toastui-calendar-weekday-event-title {
+  color: #fff !important;
+}
+/* In dark mode the white titles glare, so mute them to #aaa — the exact grey
+   Toast UI uses for the "więcej" more-events link
+   (.toastui-calendar-grid-cell-more-events). The -event-block selector is more
+   specific than the base rule above, so the dark mute must be qualified the
+   same way to actually win. */
+html.dark .toastui-calendar-weekday-event-title,
+html.dark .toastui-calendar-month-more-list .toastui-calendar-weekday-event-title,
+html.dark .toastui-calendar-weekday-event-block .toastui-calendar-weekday-event-title {
+  color: #aaa !important;
+}
+/* Only MULTI-DAY events are actually filled bars. SINGLE-DAY events live in an
+   event-block too, but they're just a coloured dot + title on the *transparent*
+   cell — so the white/#aaa bar rules above are white-on-white (invisible) in
+   light mode. Detect the dot and out-specify those rules. In light mode use the
+   dark theme foreground so it reads on the light cell; in dark mode mute to the
+   same #aaa "więcej" grey as everything else. */
+.toastui-calendar-weekday-event-block:has(.toastui-calendar-weekday-event-dot)
+  .toastui-calendar-weekday-event-title {
+  color: var(--ink) !important;
+}
+html.dark
+  .toastui-calendar-weekday-event-block:has(.toastui-calendar-weekday-event-dot)
+  .toastui-calendar-weekday-event-title {
+  color: #aaa !important;
+}
+
+/* ── Dark mode: Toast UI detail popup (rendered in a body-level portal) ──── */
+html.dark .toastui-calendar-popup-container {
+  background-color: var(--card);
+  color: var(--ink);
+}
+
+html.dark .toastui-calendar-detail-container {
+  background-color: var(--card);
+}
+
+html.dark .toastui-calendar-popup-section-item,
+html.dark .toastui-calendar-event-detail-content {
+  color: var(--ink);
+}
+
+html.dark .toastui-calendar-popup-arrow-fill {
+  border-top-color: var(--card);
+  border-bottom-color: var(--card);
+}
+
+html.dark .toastui-calendar-popup-arrow-border {
+  border-top-color: var(--border);
+  border-bottom-color: var(--border);
+}
+
+/* The "więcej" see-more popup header date/day are hard-coded to #333 in Toast
+   UI's CSS — unreadable on the dark (#242526) moreView background. Follow the
+   theme foreground instead. */
+html.dark .toastui-calendar-more-title-date,
+html.dark .toastui-calendar-more-title-day {
+  color: var(--ink);
+}
+
+/* Toast UI hard-codes the vertical day-cell separators to a light #e5e5e5 in
+   its bundled CSS (the calendar theme only drives the horizontal lines), so in
+   dark mode the verticals render bright white and bolder than the horizontals.
+   Pull them onto the same --border colour so the grid reads evenly. */
+html.dark .toastui-calendar-daygrid-cell + .toastui-calendar-daygrid-cell {
+  border-left-color: var(--border);
 }

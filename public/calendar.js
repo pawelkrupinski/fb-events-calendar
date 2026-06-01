@@ -1,4 +1,4 @@
-/* global FullCalendar */
+/* global tui */
 "use strict";
 
 const COLORS = {
@@ -7,88 +7,135 @@ const COLORS = {
 };
 
 const LS_KEY = "fbcal.disabledSources"; // store the DISABLED set (empty = all on)
+const LS_HIDE_LONG = "fbcal.hideLong"; // hide events spanning more than 3 days
+const LS_DARK = "fbcal.dark"; // dark mode toggle
+const MAX_EVENT_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
 
-function fmtRange(startIso, endIso) {
-  const start = new Date(startIso);
-  const opts = {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  };
-  const startStr = start.toLocaleString(undefined, opts);
-  if (!endIso) return startStr;
-  const end = new Date(endIso);
-  const sameDay = start.toDateString() === end.toDateString();
-  const endStr = end.toLocaleString(
-    undefined,
-    sameDay ? { hour: "numeric", minute: "2-digit" } : opts,
+// Toast UI styles its grid with inline theme values rather than CSS variables,
+// so dark mode is driven both by the page's `.dark` class (CSS vars below) and
+// by these calendar themes applied via calendar.setTheme().
+const DARK_THEME = {
+  common: {
+    backgroundColor: "#242526",
+    border: "1px solid #3a3b3c",
+    dayName: { color: "#b0b3b8" },
+    holiday: { color: "#f0828c" },
+    saturday: { color: "#9aa0ff" },
+    today: { color: "#ffffff" },
+    weekend: { backgroundColor: "#1c1e1f" },
+    gridSelection: {
+      backgroundColor: "rgba(129,140,248,0.12)",
+      border: "1px solid #818cf8",
+    },
+  },
+  month: {
+    dayName: { borderLeft: "none", backgroundColor: "#242526" },
+    dayExceptThisMonth: { color: "#65676b" },
+    holidayExceptThisMonth: { color: "#7a4a4e" },
+    weekend: { backgroundColor: "#1c1e1f" },
+    moreView: {
+      backgroundColor: "#242526",
+      border: "1px solid #3a3b3c",
+      boxShadow: "0 2px 6px rgba(0,0,0,0.6)",
+    },
+    moreViewTitle: { backgroundColor: "#242526" },
+  },
+  week: {
+    dayName: {
+      borderTop: "1px solid #3a3b3c",
+      borderBottom: "1px solid #3a3b3c",
+      borderLeft: "none",
+      backgroundColor: "#242526",
+    },
+    weekend: { backgroundColor: "#1c1e1f" },
+    today: { color: "#ffffff", backgroundColor: "rgba(129,140,248,0.12)" },
+    pastTime: { color: "#65676b" },
+    futureTime: { color: "#e4e6eb" },
+    timeGridLeft: { backgroundColor: "#242526", borderRight: "1px solid #3a3b3c" },
+    gridSelection: { color: "#818cf8" },
+    nowIndicatorLabel: { color: "#818cf8" },
+    nowIndicatorToday: { border: "1px solid #818cf8" },
+  },
+};
+
+const LIGHT_THEME = {
+  common: {
+    backgroundColor: "white",
+    border: "1px solid #e5e5e5",
+    dayName: { color: "#333" },
+    holiday: { color: "#ff4040" },
+    saturday: { color: "#333" },
+    today: { color: "#ffffff" },
+    weekend: { backgroundColor: "inherit" },
+    gridSelection: {
+      backgroundColor: "rgba(81,92,230,0.05)",
+      border: "1px solid #515ce6",
+    },
+  },
+  month: {
+    dayName: { borderLeft: "none", backgroundColor: "inherit" },
+    dayExceptThisMonth: { color: "rgba(51,51,51,0.4)" },
+    holidayExceptThisMonth: { color: "rgba(255,64,64,0.4)" },
+    weekend: { backgroundColor: "inherit" },
+    moreView: {
+      backgroundColor: "white",
+      border: "1px solid #d5d5d5",
+      boxShadow: "0 2px 6px rgba(0,0,0,0.1)",
+    },
+    moreViewTitle: { backgroundColor: "inherit" },
+  },
+  week: {
+    dayName: {
+      borderTop: "1px solid #e5e5e5",
+      borderBottom: "1px solid #e5e5e5",
+      borderLeft: "none",
+      backgroundColor: "inherit",
+    },
+    weekend: { backgroundColor: "inherit" },
+    today: { color: "#333", backgroundColor: "rgba(81,92,230,0.05)" },
+    pastTime: { color: "#bbb" },
+    futureTime: { color: "#333" },
+    timeGridLeft: { backgroundColor: "inherit", borderRight: "1px solid #e5e5e5" },
+    gridSelection: { color: "#515ce6" },
+    nowIndicatorLabel: { color: "#515ce6" },
+    nowIndicatorToday: { border: "1px solid #515ce6" },
+  },
+};
+
+// Apply the page class as early as the script runs to avoid a light flash.
+let darkMode = localStorage.getItem(LS_DARK) === "1";
+document.documentElement.classList.toggle("dark", darkMode);
+
+/** True when the event spans strictly more than 3 days. */
+function isLongEvent(ev) {
+  if (!ev.end) return false;
+  return new Date(ev.end).getTime() - new Date(ev.start).getTime() > MAX_EVENT_MS;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(
+    /[&<>"']/g,
+    (c) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[c],
   );
-  return `${startStr} – ${endStr}`;
 }
 
-// ── Detail modal ────────────────────────────────────────────────────────────
-const modal = document.getElementById("event-modal");
-
-function showModal(event) {
-  const p = event.extendedProps;
-  document.getElementById("event-title").textContent = event.title;
-  document.getElementById("event-when").textContent = fmtRange(
-    event.startStr,
-    event.endStr,
-  );
-
-  const where = document.getElementById("event-where");
-  where.textContent = p.location ? `📍 ${p.location}` : "";
-  where.classList.toggle("hidden", !p.location);
-
-  const att = document.getElementById("event-attendees");
-  att.textContent = p.attendees != null ? `👥 ${p.attendees} responded` : "";
-  att.classList.toggle("hidden", p.attendees == null);
-
-  document.getElementById("event-source").textContent =
-    `${p.sourceType === "group" ? "Group" : "Organizer"}: ${p.sourceLabel || p.source}`;
-
-  const desc = document.getElementById("event-desc");
-  desc.textContent = p.description || "";
-  desc.classList.toggle("hidden", !p.description);
-
-  const cover = document.getElementById("event-cover");
-  if (p.coverUrl) {
-    cover.src = p.coverUrl;
-    cover.classList.remove("hidden");
-  } else {
-    cover.classList.add("hidden");
-  }
-
-  const link = document.getElementById("event-link");
-  if (event.url) {
-    link.href = event.url;
-    link.classList.remove("hidden");
-  } else {
-    link.classList.add("hidden");
-  }
-
-  modal.classList.remove("hidden");
-}
-
-function hideModal() {
-  modal.classList.add("hidden");
-}
-
-modal.addEventListener("click", (e) => {
-  if (e.target === modal) hideModal();
-});
-document.querySelector(".modal-close").addEventListener("click", hideModal);
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") hideModal();
-});
+const LOCALE = "pl-PL";
+// Toast UI weekday headers, indexed 0=Sunday … 6=Saturday.
+const DAY_NAMES = ["Niedz.", "Pon.", "Wt.", "Śr.", "Czw.", "Pt.", "Sob."];
 
 // ── Group filter ──────────────────────────────────────────────────────────────
 /** Sources the user has switched OFF. Persisted so the choice survives reloads. */
 const disabled = new Set(loadDisabled());
-/** source URL → friendly label, for the event modal. */
+/** Whether to hide events spanning more than 3 days. */
+let hideLong = localStorage.getItem(LS_HIDE_LONG) === "1";
+/** source URL → friendly label, for the event body. */
 const labelBySource = new Map();
 
 function loadDisabled() {
@@ -154,7 +201,8 @@ async function buildFilters(onChange) {
     const on = total - disabled.size;
     allEl.checked = on === total;
     allEl.indeterminate = on > 0 && on < total;
-    summaryEl.textContent = on === total ? `(all ${total})` : `(${on}/${total})`;
+    summaryEl.textContent =
+      on === total ? `(wszystkie ${total})` : `(${on}/${total})`;
   }
 
   allEl.addEventListener("change", () => {
@@ -171,54 +219,186 @@ async function buildFilters(onChange) {
   syncAll();
 }
 
+// ── Event adapter ─────────────────────────────────────────────────────────────
+/** Build the HTML shown in Toast UI's detail popup body. */
+function detailBody(ev) {
+  const p = ev.extendedProps;
+  const parts = [];
+  if (p.coverUrl)
+    parts.push(
+      `<img class="event-cover" src="${escapeHtml(p.coverUrl)}" alt="" />`,
+    );
+  if (p.attendees != null)
+    parts.push(`<p class="event-meta">👥 ${p.attendees} odpowiedziało</p>`);
+  const sourceLabel = labelBySource.get(p.source) || p.source;
+  parts.push(
+    `<p class="event-meta event-source">${
+      p.sourceType === "group" ? "Grupa" : "Organizator"
+    }: ${escapeHtml(sourceLabel)}</p>`,
+  );
+  if (p.description)
+    parts.push(
+      `<p class="event-desc">${escapeHtml(p.description)}</p>`,
+    );
+  if (ev.url)
+    parts.push(
+      `<a class="event-link" target="_blank" rel="noopener" href="${escapeHtml(
+        ev.url,
+      )}">Otwórz na Facebooku ↗</a>`,
+    );
+  return parts.join("");
+}
+
+/** Turn an /api/events object into a Toast UI calendar event. */
+function adaptEvent(ev) {
+  const color = COLORS[ev.extendedProps.sourceType] || "#666";
+  return {
+    id: ev.id,
+    calendarId: ev.extendedProps.sourceType,
+    title: ev.title,
+    start: ev.start,
+    end: ev.end || ev.start,
+    isReadOnly: true,
+    location: ev.extendedProps.location || "",
+    backgroundColor: color,
+    borderColor: color,
+    color: "#fff",
+    body: detailBody(ev),
+  };
+}
+
 // ── Calendar ────────────────────────────────────────────────────────────────
 document.addEventListener("DOMContentLoaded", () => {
-  const calendarEl = document.getElementById("calendar");
-  const calendar = new FullCalendar.Calendar(calendarEl, {
-    initialView: "dayGridMonth",
-    headerToolbar: {
-      left: "prev,next today",
-      center: "title",
-      right: "dayGridMonth,timeGridWeek",
+  const Calendar = tui.Calendar;
+  const container = document.getElementById("calendar");
+  const calendar = new Calendar(container, {
+    defaultView: "month",
+    useDetailPopup: true,
+    isReadOnly: true,
+    usageStatistics: false,
+    gridSelection: false,
+    week: {
+      startDayOfWeek: 1,
+      dayNames: DAY_NAMES,
+      eventView: ["time"],
+      taskView: false,
     },
-    buttonText: { today: "Today", month: "Month", week: "Week" },
-    nowIndicator: true,
-    height: "auto",
-    eventDisplay: "block",
-    events: async (info, success, failure) => {
-      try {
-        const url = `/api/events?start=${encodeURIComponent(
-          info.startStr,
-        )}&end=${encodeURIComponent(info.endStr)}`;
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const visible = data.filter(
-          (ev) => !disabled.has(ev.extendedProps.source),
-        );
-        for (const ev of visible) {
-          const color = COLORS[ev.extendedProps.sourceType] || "#666";
-          ev.backgroundColor = color;
-          ev.borderColor = color;
-          // Attach the friendly label for the modal.
-          ev.extendedProps.sourceLabel = labelBySource.get(
-            ev.extendedProps.source,
-          );
-        }
-        success(visible);
-      } catch (err) {
-        failure(err);
-      }
-    },
-    eventClick: (arg) => {
-      arg.jsEvent.preventDefault();
-      showModal(arg.event);
+    month: { startDayOfWeek: 1, dayNames: DAY_NAMES, visibleEventCount: 10 },
+    calendars: [
+      { id: "group", name: "Group", backgroundColor: COLORS.group },
+      { id: "organizer", name: "Organizer", backgroundColor: COLORS.organizer },
+    ],
+    template: {
+      // Polish replacement for the default "N more" overflow link.
+      monthGridHeaderExceed(hidden) {
+        return `+${hidden} więcej`;
+      },
+      // Polish weekday in the "more events" popup header (default is English,
+      // e.g. "Mon"). `day` is 0=Sunday … 6=Saturday, matching DAY_NAMES.
+      monthMoreTitleDate(moreTitle) {
+        const { date, day } = moreTitle;
+        return `<span class="toastui-calendar-more-title-date">${date}</span> <span class="toastui-calendar-more-title-day">${DAY_NAMES[day]}</span>`;
+      },
     },
   });
-  calendar.render();
 
-  // Build the filter, refetching events whenever the selection changes.
-  buildFilters(() => calendar.refetchEvents());
+  // Dark mode — toggle the page class and the calendar's own theme together.
+  function applyTheme() {
+    document.documentElement.classList.toggle("dark", darkMode);
+    calendar.setTheme(darkMode ? DARK_THEME : LIGHT_THEME);
+  }
+  applyTheme();
+
+  const darkEl = document.getElementById("dark-mode");
+  darkEl.checked = darkMode;
+  darkEl.addEventListener("change", () => {
+    darkMode = darkEl.checked;
+    localStorage.setItem(LS_DARK, darkMode ? "1" : "0");
+    applyTheme();
+  });
+
+  const titleEl = document.getElementById("cal-title");
+
+  function updateTitle() {
+    const d = calendar.getDate().toDate();
+    if (calendar.getViewName() === "month") {
+      titleEl.textContent = d.toLocaleString(LOCALE, {
+        month: "long",
+        year: "numeric",
+      });
+    } else {
+      const s = calendar.getDateRangeStart().toDate();
+      const e = calendar.getDateRangeEnd().toDate();
+      const opts = { month: "short", day: "numeric" };
+      titleEl.textContent = `${s.toLocaleDateString(
+        LOCALE,
+        opts,
+      )} – ${e.toLocaleDateString(LOCALE, { ...opts, year: "numeric" })}`;
+    }
+  }
+
+  /** Fetch the visible range, drop disabled sources, and (re)draw events. */
+  async function refresh() {
+    updateTitle();
+    const start = calendar.getDateRangeStart().toDate();
+    const end = calendar.getDateRangeEnd().toDate();
+    // Pad the end by a day — the range end is the start of the last visible day.
+    const endPad = new Date(end.getTime() + 24 * 60 * 60 * 1000);
+    try {
+      const url = `/api/events?start=${encodeURIComponent(
+        start.toISOString(),
+      )}&end=${encodeURIComponent(endPad.toISOString())}`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const visible = data.filter(
+        (ev) =>
+          !disabled.has(ev.extendedProps.source) &&
+          !(hideLong && isLongEvent(ev)),
+      );
+      calendar.clear();
+      calendar.createEvents(visible.map(adaptEvent));
+    } catch (err) {
+      console.error("Failed to load events", err);
+    }
+  }
+
+  // Navigation — drive Toast UI's prev/next/today through the buttons.
+  document.getElementById("nav-prev").addEventListener("click", () => {
+    calendar.prev();
+    refresh();
+  });
+  document.getElementById("nav-next").addEventListener("click", () => {
+    calendar.next();
+    refresh();
+  });
+  document.getElementById("nav-today").addEventListener("click", () => {
+    calendar.today();
+    refresh();
+  });
+
+  // "Hide 3+ day events" toggle — persisted across reloads.
+  const hideLongEl = document.getElementById("hide-long");
+  hideLongEl.checked = hideLong;
+  hideLongEl.addEventListener("change", () => {
+    hideLong = hideLongEl.checked;
+    localStorage.setItem(LS_HIDE_LONG, hideLong ? "1" : "0");
+    refresh();
+  });
+
+  // View switch (month / week).
+  for (const btn of document.querySelectorAll(".view-btn")) {
+    btn.addEventListener("click", () => {
+      for (const b of document.querySelectorAll(".view-btn"))
+        b.classList.toggle("is-active", b === btn);
+      calendar.changeView(btn.dataset.view);
+      refresh();
+    });
+  }
+
+  // Initial draw, then refetch whenever the group selection changes.
+  refresh();
+  buildFilters(() => refresh());
 
   // Collapse/expand the filter panel.
   const toggle = document.getElementById("filters-toggle");

@@ -1,65 +1,77 @@
 <!doctype html>
-<html lang="en">
+<html lang="pl">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FB Events Calendar</title>
+    <title>Kalendarz wydarzeń FB</title>
+    <!-- Toast UI Calendar (latest), same source as ../events-web -->
     <link
       rel="stylesheet"
-      href="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/index.global.min.css"
+      href="https://uicdn.toast.com/calendar/latest/toastui-calendar.min.css"
     />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <header class="topbar">
-      <h1>FB Events</h1>
-      <div class="legend">
-        <span class="dot dot-group"></span> Group
-        <span class="dot dot-organizer"></span> Organizer
+      <h1>Wydarzenia FB</h1>
+      <div class="topbar-right">
+        <label class="cal-check">
+          <input type="checkbox" id="dark-mode" />
+          Tryb ciemny
+        </label>
+        <div class="legend">
+          <span class="dot dot-group"></span> Grupa
+          <span class="dot dot-organizer"></span> Organizator
+        </div>
       </div>
     </header>
 
     <main>
-      <section id="filters" class="filters" aria-label="Filter by group">
+      <section id="filters" class="filters" aria-label="Filtruj wg grupy">
         <div class="filters-head">
           <button
             id="filters-toggle"
             class="filters-toggle"
             aria-expanded="true"
           >
-            Groups <span id="filters-summary" class="filters-summary"></span>
+            Grupy <span id="filters-summary" class="filters-summary"></span>
           </button>
         </div>
         <div id="filters-body" class="filters-body">
           <label class="filter-row filter-all">
             <input type="checkbox" id="filter-all" checked />
-            <strong>All groups</strong>
+            <strong>Wszystkie grupy</strong>
           </label>
           <div id="filter-list" class="filter-list"></div>
         </div>
       </section>
 
+      <!-- Toast UI ships no header toolbar, so we drive prev/next/today and
+           the view switch ourselves through the calendar API. -->
+      <div class="cal-toolbar">
+        <div class="cal-nav">
+          <button id="nav-prev" class="cal-btn" aria-label="Poprzedni">‹</button>
+          <button id="nav-today" class="cal-btn">Dziś</button>
+          <button id="nav-next" class="cal-btn" aria-label="Następny">›</button>
+        </div>
+        <h2 id="cal-title" class="cal-title"></h2>
+        <div class="cal-views">
+          <label class="cal-check">
+            <input type="checkbox" id="hide-long" />
+            Ukryj wydarzenia 3+ dni
+          </label>
+          <button class="cal-btn view-btn is-active" data-view="month">
+            Miesiąc
+          </button>
+          <button class="cal-btn view-btn" data-view="week">Tydzień</button>
+        </div>
+      </div>
+
       <div id="calendar"></div>
     </main>
 
-    <!-- Event detail modal -->
-    <div id="event-modal" class="modal hidden">
-      <div class="modal-card">
-        <button class="modal-close" aria-label="Close">&times;</button>
-        <img id="event-cover" class="event-cover hidden" alt="" />
-        <h2 id="event-title"></h2>
-        <p id="event-when" class="event-meta"></p>
-        <p id="event-where" class="event-meta"></p>
-        <p id="event-attendees" class="event-meta"></p>
-        <p id="event-source" class="event-meta event-source"></p>
-        <p id="event-desc" class="event-desc"></p>
-        <a id="event-link" class="event-link" target="_blank" rel="noopener"
-          >Open on Facebook ↗</a
-        >
-      </div>
-    </div>
-
-    <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/index.global.min.js"></script>
+    <!-- Toast UI Calendar (latest), same source as ../events-web -->
+    <script src="https://uicdn.toast.com/calendar/latest/toastui-calendar.min.js"></script>
     <script src="/calendar.js"></script>
   </body>
 </html>
