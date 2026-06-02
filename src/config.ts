@@ -30,6 +30,17 @@ const envSchema = z.object({
     .string()
     .default("true")
     .transform((v) => v.toLowerCase() !== "false"),
+  // ── Failure alerts ─────────────────────────────────────────────────────────
+  // Where to email when a scrape fails because the FB session is dead. Blank
+  // disables alerting. SMTP_* configure the sender (Gmail defaults); leaving
+  // SMTP_USER/SMTP_PASS blank turns the email into a logged warning instead.
+  ALERT_EMAIL: z.string().default("pawel.krupinski@gmail.com"),
+  SMTP_HOST: z.string().default("smtp.gmail.com"),
+  SMTP_PORT: z.coerce.number().int().positive().default(465),
+  SMTP_USER: z.string().default(""),
+  SMTP_PASS: z.string().default(""),
+  // Optional From: header; falls back to SMTP_USER when blank.
+  SMTP_FROM: z.string().default(""),
 });
 
 const parsedEnv = envSchema.parse(process.env);

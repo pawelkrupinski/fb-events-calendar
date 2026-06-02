@@ -34,6 +34,18 @@ import { openSession, scrapeSource, sourcePause, isLoggedIn } from "./facebook.j
  */
 const SCRAPE_CONCURRENCY = 1;
 
+/**
+ * Thrown when the scrape can't proceed because the Facebook session is logged
+ * out (an expired FB_XS is the usual cause). A distinct type so the cron loop
+ * can tell this apart from ordinary scrape errors and alert + retry on it.
+ */
+export class FbSessionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FbSessionError";
+  }
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -169,7 +181,7 @@ async function scrapeAndStore(
   // back empty and looks like the groups have no events.
   if (fbCookies() && !(await isLoggedIn(session.context))) {
     await session.close();
-    throw new Error(
+    throw new FbSessionError(
       "Facebook session is not logged in — FB_XS has likely expired. Refresh " +
         "FB_C_USER/FB_XS (and optionally FB_DATR/FB_SB/FB_FR) in .env from a " +
         "browser where you're logged in, then re-run.",

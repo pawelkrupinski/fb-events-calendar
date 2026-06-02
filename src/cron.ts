@@ -1,9 +1,23 @@
 import cron, { type ScheduledTask } from "node-cron";
 import { config } from "./config.js";
-import { runScrape, syncWatchlist, scrapeSourcesOnce } from "./scraper/run.js";
+import {
+  runScrape,
+  syncWatchlist,
+  scrapeSourcesOnce,
+  FbSessionError,
+} from "./scraper/run.js";
+import { sendAlert } from "./notify.js";
 import type { Source } from "./models.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * When a cron scrape dies because the FB session is dead, wait this long, then
+ * kick off one more scrape — the logged-out state is occasionally a transient
+ * blip that a fresh session check clears. A real cookie expiry just fails again
+ * and we stop (no further retry) so we never loop.
+ */
+const FB_RETRY_DELAY_MS = 5 * 60_000;
 
 let running = false;
 
@@ -17,7 +31,11 @@ export function isScraping(): boolean {
  * admin-triggered syncs can never run a second browser session concurrently.
  * Returns false (and skips) if a scrape is already running.
  */
-async function guarded(label: string, fn: () => Promise<unknown>): Promise<boolean> {
+async function guarded(
+  label: string,
+  fn: () => Promise<unknown>,
+  onError?: (err: unknown) => void,
+): Promise<boolean> {
   if (running) {
     console.log(`[${label}] a scrape is already running; skipping`);
     return false;
@@ -27,15 +45,38 @@ async function guarded(label: string, fn: () => Promise<unknown>): Promise<boole
     await fn();
   } catch (err) {
     console.error(`[${label}] scrape failed:`, err);
+    onError?.(err);
   } finally {
     running = false;
   }
   return true;
 }
 
-/** Guarded scrape — skips if a previous run is still in flight. */
-async function tick(): Promise<void> {
-  await guarded("cron", runScrape);
+/**
+ * Guarded cron scrape — skips if a previous run is still in flight. On a dead
+ * FB session it emails an alert and (unless this already *is* the retry) kicks
+ * off one more scrape after a delay.
+ */
+async function tick(isRetry = false): Promise<void> {
+  await guarded("cron", runScrape, (err) => {
+    if (!(err instanceof FbSessionError)) return;
+    if (isRetry) {
+      void sendAlert(
+        "Facebook scrape failed again — session still dead",
+        `${err.message}\n\nThe automatic retry also failed. ` +
+          "Refresh the FB_* cookies in .env from a logged-in browser, then re-run.",
+      );
+      return;
+    }
+    void sendAlert(
+      "Facebook scrape failed — session expired",
+      `${err.message}\n\nKicking off one more scrape in ` +
+        `${Math.round(FB_RETRY_DELAY_MS / 60_000)} min in case it was a transient blip.`,
+    );
+    // running is reset in guarded's finally before this delay elapses, so the
+    // retry tick re-acquires the lock cleanly.
+    setTimeout(() => void tick(true), FB_RETRY_DELAY_MS);
+  });
 }
 
 /**
