@@ -252,7 +252,9 @@ async function recordedScrape(
   label: string | null,
   sources: Source[],
 ): Promise<number> {
-  const runId = startScrapeRun(kind, label, nowSec());
+  // For an organizer fetch (one source) link the label to its profile URL.
+  const labelUrl = kind === "organizer-fetch" ? (sources[0]?.url ?? null) : null;
+  const runId = startScrapeRun(kind, label, nowSec(), labelUrl);
   try {
     const n = await scrapeAndStore(sources, runId);
     finishScrapeRun(runId, "ok", nowSec(), n, null);

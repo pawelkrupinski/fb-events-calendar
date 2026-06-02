@@ -18,6 +18,7 @@ import {
   saveOrganizerTags,
   applyOrganizerTags,
   addOrganizerSource,
+  setOrganizerIgnoredState,
   fetchOrganizerEvents,
   getFetchQueue,
   recentlyFetchedEvents,
@@ -132,6 +133,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // Add an organizer to the watchlist as a source (body: { id, sync? }).
   app.post("/api/admin/organizers/add-source", async (req, reply) =>
     guard(reply, () => addOrganizerSource(req.body, now())),
+  );
+
+  // Ignore / un-ignore an organizer (body: { id, ignored }). Ignoring deletes
+  // its events and stops future ones being persisted.
+  app.post("/api/admin/organizers/ignore", async (req, reply) =>
+    guard(reply, () => setOrganizerIgnoredState(req.body, now())),
   );
 
   // Scrape all of an organizer's events on demand, once (body: { id }).

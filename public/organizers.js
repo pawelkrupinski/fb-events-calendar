@@ -253,19 +253,30 @@ function organizerCard(org) {
 
   const addBtn = document.createElement("button");
   addBtn.className = "btn";
-  addBtn.disabled = !org.url;
   if (!org.url) addBtn.title = "Brak linku do profilu";
 
-  // Reflect the observe state on both the head badge and the toggle button.
-  function renderObserve() {
-    observedBadge.textContent = org.isSource ? "obserwowany ✓" : "";
+  const ignoreBtn = document.createElement("button");
+  ignoreBtn.className = "btn btn-danger";
+
+  // Reflect observe + ignore state on the head badge and the buttons.
+  function renderState() {
+    observedBadge.textContent = org.ignored
+      ? "🚫 ignorowany"
+      : org.isSource
+        ? "obserwowany ✓"
+        : "";
     addBtn.textContent = org.isSource
       ? "Przestań obserwować"
       : "Dodaj do obserwowanych";
+    ignoreBtn.textContent = org.ignored ? "Przywróć" : "Ignoruj";
+    // An ignored organizer has no events and shouldn't be fetched/watched.
+    fetchBtn.disabled = !org.url || org.ignored;
+    addBtn.disabled = !org.url || org.ignored;
+    card.style.opacity = org.ignored ? "0.55" : "";
   }
-  renderObserve();
+  renderState();
 
-  buttons.append(fetchBtn, addBtn, rowStatus);
+  buttons.append(fetchBtn, addBtn, ignoreBtn, rowStatus);
 
   // Collapsible per-event list, lazy-loaded on first expand. The whole header
   // row is the toggle (clicking the profile link inside it still works).
@@ -348,11 +359,40 @@ function organizerCard(org) {
             : "dodano do obserwowanych ✓ (pobierze się przy następnej synchronizacji)",
         );
       }
-      renderObserve();
+      renderState();
     } catch (err) {
       note(err.message, true);
     } finally {
-      addBtn.disabled = !org.url;
+      renderState();
+    }
+  });
+
+  // Ignore / un-ignore. Ignoring deletes the organizer's events and stops
+  // future ones being kept; un-ignoring just clears the flag.
+  ignoreBtn.addEventListener("click", async () => {
+    if (!org.ignored) {
+      const ok = confirm(
+        `Ignorować „${org.name}”?\n\n` +
+          `Usunie to ${org.count} jego wydarzeń z kalendarza i nie będzie ` +
+          `zapisywać przyszłych. Możesz to cofnąć przyciskiem „Przywróć”.`,
+      );
+      if (!ok) return;
+    }
+    ignoreBtn.disabled = true;
+    try {
+      const r = await api("POST", "/api/admin/organizers/ignore", {
+        id: org.id,
+        ignored: !org.ignored,
+      });
+      note(
+        r.ignored
+          ? `zignorowano ✓ (usunięto ${r.deleted} wydarzeń)`
+          : "przywrócono ✓ (wróci przy następnym pobraniu)",
+      );
+      await loadOrganizers(); // refresh counts, sorting and the ignored section
+    } catch (err) {
+      note(err.message, true);
+      ignoreBtn.disabled = false;
     }
   });
 

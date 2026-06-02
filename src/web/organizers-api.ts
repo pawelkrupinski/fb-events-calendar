@@ -3,6 +3,7 @@ import {
   listOrganizers,
   getOrganizer,
   setOrganizerTags,
+  setOrganizerIgnored,
   applyTagsToOrganizer,
   removeTagFromOrganizer,
   eventsForOrganizer,
@@ -31,6 +32,8 @@ export interface OrganizerView {
   count: number;
   /** Whether this organizer is already a watchlist source (scraped on its own). */
   isSource: boolean;
+  /** When true, ignored — its events are deleted and future ones aren't kept. */
+  ignored: boolean;
 }
 
 /**
@@ -160,6 +163,40 @@ export function addOrganizerSource(
   );
   const started = parsed.data.sync ? triggerSync() : false;
   return { url, started, alreadySource: existing !== null };
+}
+
+const ignoreSchema = z.object({
+  id: z.string().min(1),
+  ignored: z.boolean(),
+});
+
+/**
+ * Ignore (or un-ignore) an organizer. Ignoring deletes all of its events now
+ * and — via the upsert's ignored-id guard — stops future ones being persisted;
+ * it also deactivates the organizer's own watchlist source (if any) so the
+ * scraper stops visiting its page. Un-ignoring just clears the flag (events
+ * return on the next scrape/backfill). Returns how many events were deleted.
+ */
+export function setOrganizerIgnoredState(
+  input: unknown,
+  nowTs: number,
+): { id: string; ignored: boolean; deleted: number } {
+  const parsed = ignoreSchema.safeParse(input);
+  if (!parsed.success) throw new BadRequest("Invalid input.");
+  const org = getOrganizer(parsed.data.id);
+  if (!org) throw new BadRequest("Unknown organizer.");
+  const res = setOrganizerIgnored(parsed.data.id, parsed.data.ignored);
+  if (res === null) throw new BadRequest("Unknown organizer.");
+  // Stop scraping its own page too when ignoring (don't auto-reactivate on un-ignore).
+  if (parsed.data.ignored && org.url) {
+    try {
+      const url = normalizeUrl(org.url);
+      if (getSource(url)) upsertSource(url, { active: false }, nowTs);
+    } catch {
+      /* non-fb / unparseable url — nothing to deactivate */
+    }
+  }
+  return { id: parsed.data.id, ignored: parsed.data.ignored, deleted: res.deleted };
 }
 
 const fetchEventsSchema = z.object({ id: z.string().min(1) });

@@ -27,6 +27,7 @@ const {
   saveOrganizerTags,
   applyOrganizerTags,
   addOrganizerSource,
+  setOrganizerIgnoredState,
   fetchOrganizerEvents,
 } = await import("../src/web/organizers-api.js");
 
@@ -191,5 +192,50 @@ describe("fetch organizer events on demand", () => {
     // Promoting it to active flips the flag.
     upsertSource("https://www.facebook.com/org.one/", { active: true }, NOW);
     expect(getOrganizers().find((o) => o.id === "o1")!.isSource).toBe(true);
+  });
+});
+
+describe("ignore organizer", () => {
+  const O3: Organizer = {
+    id: "o3",
+    name: "Spam Org",
+    url: "https://www.facebook.com/spam.org",
+  };
+
+  beforeAll(() => {
+    upsertEvents([
+      ev({ fbid: "s1", organizers: [O3], title: "Spam A", startTs: NOW + 100 }),
+      ev({ fbid: "s2", organizers: [O3], title: "Spam B", startTs: NOW + 200 }),
+    ]);
+  });
+
+  it("ignoring deletes the organizer's events but keeps it listed (count 0, ignored)", () => {
+    expect(listOrganizers().find((o) => o.id === "o3")!.count).toBe(2);
+    const r = setOrganizerIgnoredState({ id: "o3", ignored: true }, NOW);
+    expect(r.deleted).toBe(2);
+    const o3 = listOrganizers().find((o) => o.id === "o3")!;
+    expect(o3.ignored).toBe(true);
+    expect(o3.count).toBe(0);
+    expect(listOrganizerEvents({ id: "o3" })).toEqual([]); // events gone
+  });
+
+  it("future events hosted by an ignored organizer are not persisted", () => {
+    upsertEvents([
+      ev({ fbid: "s3", organizers: [O3], title: "Spam C", startTs: NOW + 300 }),
+    ]);
+    expect(listOrganizerEvents({ id: "o3" })).toEqual([]); // still none
+  });
+
+  it("un-ignoring lets its events persist again", () => {
+    setOrganizerIgnoredState({ id: "o3", ignored: false }, NOW);
+    upsertEvents([
+      ev({ fbid: "s4", organizers: [O3], title: "Spam D", startTs: NOW + 400 }),
+    ]);
+    expect(listOrganizerEvents({ id: "o3" }).map((e) => e.fbid)).toEqual(["s4"]);
+    expect(listOrganizers().find((o) => o.id === "o3")!.ignored).toBe(false);
+  });
+
+  it("rejects unknown organizer ids", () => {
+    expect(() => setOrganizerIgnoredState({ id: "nope", ignored: true }, NOW)).toThrow();
   });
 });

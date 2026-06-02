@@ -48,7 +48,7 @@ afterAll(() => {
 
 describe("scrape run stats", () => {
   it("records a run with its fetched events (snapshot, dedup)", () => {
-    const id = startScrapeRun("organizer-fetch", "Org One", 1000);
+    const id = startScrapeRun("organizer-fetch", "Org One", 1000, "https://fb/org.one");
     addRunEvents(id, [
       ev({ fbid: "a", title: "A", startTs: 2000, url: "https://e/a" }),
       ev({ fbid: "b", title: "B", startTs: 3000 }),
@@ -62,6 +62,7 @@ describe("scrape run stats", () => {
       id,
       kind: "organizer-fetch",
       label: "Org One",
+      labelUrl: "https://fb/org.one",
       status: "ok",
       eventsNew: 2,
       eventsFetched: 2,
@@ -84,6 +85,7 @@ describe("scrape run stats", () => {
     expect(runs[0]).toMatchObject({
       kind: "cron",
       label: null,
+      labelUrl: null,
       status: "error",
       error: "boom",
       eventsFetched: 0,

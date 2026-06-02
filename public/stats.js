@@ -97,10 +97,14 @@ function runCard(run) {
 
   const head = document.createElement("div");
   head.className = "source-head" + (expandable ? " clickable" : "");
+  const titleText = run.label || kind.title;
+  const titleHtml = run.labelUrl
+    ? `<a href="${escapeHtml(run.labelUrl)}" target="_blank" rel="noopener">${escapeHtml(titleText)}</a>`
+    : escapeHtml(titleText);
   head.innerHTML =
     (expandable ? `<span class="expand-caret">▸</span>` : "") +
     `<span class="run-kind ${escapeHtml(run.kind)}">${escapeHtml(kind.label)}</span>` +
-    `<span class="source-title">${escapeHtml(run.label || kind.title)}</span>` +
+    `<span class="source-title">${titleHtml}</span>` +
     `<span class="source-count">${escapeHtml(WHEN_FMT.format(new Date(run.startedAt * 1000)))}</span>` +
     `<span class="run-status ${escapeHtml(run.status)}">${escapeHtml(statusText(run))}</span>` +
     `<span class="source-count">${run.eventsFetched} pobranych</span>`;

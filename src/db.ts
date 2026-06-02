@@ -97,7 +97,10 @@ export function migrate(): void {
       name       TEXT NOT NULL,
       url        TEXT,
       tags       TEXT NOT NULL DEFAULT '[]',
-      created_at INTEGER NOT NULL DEFAULT 0
+      created_at INTEGER NOT NULL DEFAULT 0,
+      -- When 1, this organizer is ignored: its events are deleted and future
+      -- events it hosts are never persisted (the upsert skips them).
+      ignored    INTEGER NOT NULL DEFAULT 0
     );
 
     -- Which organizer(s) host which event (many-to-many).
@@ -119,6 +122,9 @@ export function migrate(): void {
       id          INTEGER PRIMARY KEY AUTOINCREMENT,
       kind        TEXT NOT NULL,
       label       TEXT,
+      -- Optional link for the label (the organizer's profile URL for fetches),
+      -- so the stats page can render the label as a clickable link.
+      label_url   TEXT,
       started_at  INTEGER NOT NULL,
       finished_at INTEGER,
       status      TEXT NOT NULL DEFAULT 'running',
@@ -150,6 +156,13 @@ export function migrate(): void {
     "last_scraped_at INTEGER NOT NULL DEFAULT 0",
   );
   addColumnIfMissing(d, "events", "city", "city TEXT");
+  addColumnIfMissing(
+    d,
+    "organizers",
+    "ignored",
+    "ignored INTEGER NOT NULL DEFAULT 0",
+  );
+  addColumnIfMissing(d, "scrape_runs", "label_url", "label_url TEXT");
   backfillCities();
   dedupeStoredEvents();
   seedSources();
@@ -358,10 +371,13 @@ export function upsertEvents(events: AppEvent[]): number {
      WHERE title = :title AND start_ts = :start_ts AND source = :source
        AND fbid != :fbid`,
   );
+  // Drop events hosted by an ignored organizer — they must never be persisted.
+  const ignored = ignoredOrganizerIds();
   d.exec("BEGIN");
   let stored = 0;
   try {
     for (const e of events) {
+      if ((e.organizers ?? []).some((o) => ignored.has(o.id))) continue;
       const twins = (
         twinStmt.all({
           title: e.title,
@@ -865,6 +881,8 @@ export interface OrganizerCount {
   tags: string[];
   /** Events currently stored that this organizer hosts. */
   count: number;
+  /** When true, the organizer is ignored (events deleted, future ones dropped). */
+  ignored: boolean;
 }
 
 /** Parse a JSON-array tags column into a clean string[] (malformed → []). */
@@ -878,27 +896,33 @@ function parseTagsJson(raw: string): string[] {
 }
 
 /**
- * Organizers that host at least one currently-stored event, most events first.
- * (The JOIN drops organizers whose events were all purged, so the list mirrors
- * what's actually on the calendar.) `count` is the number of those events.
+ * Organizers that host at least one currently-stored event (most events first),
+ * PLUS any ignored organizer even with zero events — so an ignored organizer
+ * (whose events were deleted) still shows on the page and can be restored.
+ * Ignored ones sort last. `count` is the number of currently-stored events.
  */
 export function listOrganizers(): OrganizerCount[] {
   const d = getDb();
   const rows = d
     .prepare(
       `SELECT o.id AS id, o.name AS name, o.url AS url, o.tags AS tags,
-              COUNT(e.fbid) AS count
+              o.ignored AS ignored,
+              (SELECT COUNT(*) FROM event_organizers eo
+               JOIN events e ON e.fbid = eo.fbid
+               WHERE eo.organizer_id = o.id) AS count
        FROM organizers o
-       JOIN event_organizers eo ON eo.organizer_id = o.id
-       JOIN events e ON e.fbid = eo.fbid
-       GROUP BY o.id
-       ORDER BY count DESC, o.name ASC`,
+       WHERE o.ignored = 1
+          OR EXISTS (SELECT 1 FROM event_organizers eo
+                     JOIN events e ON e.fbid = eo.fbid
+                     WHERE eo.organizer_id = o.id)
+       ORDER BY o.ignored ASC, count DESC, o.name ASC`,
     )
     .all() as unknown as Array<{
     id: string;
     name: string;
     url: string | null;
     tags: string;
+    ignored: number;
     count: number;
   }>;
   return rows.map((r) => ({
@@ -907,22 +931,87 @@ export function listOrganizers(): OrganizerCount[] {
     url: r.url,
     tags: parseTagsJson(r.tags),
     count: r.count,
+    ignored: r.ignored !== 0,
   }));
 }
 
-/** One organizer with its default tags, or null. */
-export function getOrganizer(
-  id: string,
-): { id: string; name: string; url: string | null; tags: string[] } | null {
+/** One organizer with its default tags + ignored flag, or null. */
+export function getOrganizer(id: string): {
+  id: string;
+  name: string;
+  url: string | null;
+  tags: string[];
+  ignored: boolean;
+} | null {
   const d = getDb();
   const row = d
-    .prepare(`SELECT id, name, url, tags FROM organizers WHERE id = :id`)
+    .prepare(`SELECT id, name, url, tags, ignored FROM organizers WHERE id = :id`)
     .get({ id }) as unknown as
-    | { id: string; name: string; url: string | null; tags: string }
+    | { id: string; name: string; url: string | null; tags: string; ignored: number }
     | undefined;
   return row
-    ? { id: row.id, name: row.name, url: row.url, tags: parseTagsJson(row.tags) }
+    ? {
+        id: row.id,
+        name: row.name,
+        url: row.url,
+        tags: parseTagsJson(row.tags),
+        ignored: row.ignored !== 0,
+      }
     : null;
+}
+
+/**
+ * Set an organizer's `ignored` flag. When ignoring, also delete every event it
+ * hosts (cascading their tags and organizer links) — an ignored organizer's
+ * events are removed from the calendar. Returns the number of events deleted,
+ * or null when the organizer is unknown. (Future events it hosts are dropped at
+ * persist time; see {@link ignoredOrganizerIds} + {@link upsertEvents}.)
+ */
+export function setOrganizerIgnored(
+  id: string,
+  ignored: boolean,
+): { deleted: number } | null {
+  const d = getDb();
+  const exists = d.prepare(`SELECT 1 FROM organizers WHERE id = :id`).get({ id });
+  if (!exists) return null;
+  let deleted = 0;
+  d.exec("BEGIN");
+  try {
+    d.prepare(`UPDATE organizers SET ignored = :ig WHERE id = :id`).run({
+      ig: ignored ? 1 : 0,
+      id,
+    });
+    if (ignored) {
+      const fbids = (
+        d
+          .prepare(`SELECT fbid FROM event_organizers WHERE organizer_id = :id`)
+          .all({ id }) as unknown as Array<{ fbid: string }>
+      ).map((r) => r.fbid);
+      if (fbids.length > 0) {
+        const ph = fbids.map((_, i) => `:f${i}`).join(", ");
+        const params: Record<string, string> = {};
+        fbids.forEach((f, i) => (params[`f${i}`] = f));
+        d.prepare(`DELETE FROM event_tags WHERE fbid IN (${ph})`).run(params);
+        d.prepare(`DELETE FROM event_organizers WHERE fbid IN (${ph})`).run(params);
+        deleted = Number(
+          d.prepare(`DELETE FROM events WHERE fbid IN (${ph})`).run(params).changes,
+        );
+      }
+    }
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+  return { deleted };
+}
+
+/** Ids of organizers currently ignored — used by the upsert to drop their events. */
+export function ignoredOrganizerIds(): Set<string> {
+  const rows = getDb()
+    .prepare(`SELECT id FROM organizers WHERE ignored = 1`)
+    .all() as unknown as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
 }
 
 /** Replace an organizer's default tags. Returns the cleaned set (or null if unknown). */
@@ -1045,6 +1134,8 @@ export interface ScrapeRun {
   id: number;
   kind: ScrapeRunKind;
   label: string | null;
+  /** Link for the label (organizer profile URL for fetches); null otherwise. */
+  labelUrl: string | null;
   startedAt: number;
   finishedAt: number | null;
   status: ScrapeRunStatus;
@@ -1068,13 +1159,14 @@ export function startScrapeRun(
   kind: ScrapeRunKind,
   label: string | null,
   startedAt: number,
+  labelUrl: string | null = null,
 ): number {
   const info = getDb()
     .prepare(
-      `INSERT INTO scrape_runs (kind, label, started_at, status)
-       VALUES (:kind, :label, :started_at, 'running')`,
+      `INSERT INTO scrape_runs (kind, label, label_url, started_at, status)
+       VALUES (:kind, :label, :label_url, :started_at, 'running')`,
     )
-    .run({ kind, label, started_at: startedAt });
+    .run({ kind, label, label_url: labelUrl, started_at: startedAt });
   return Number(info.lastInsertRowid);
 }
 
@@ -1129,8 +1221,8 @@ export function addRunEvents(runId: number, events: AppEvent[]): number {
 export function recentScrapeRuns(limit = 50): ScrapeRun[] {
   const rows = getDb()
     .prepare(
-      `SELECT r.id, r.kind, r.label, r.started_at, r.finished_at, r.status,
-              r.events_new, r.error,
+      `SELECT r.id, r.kind, r.label, r.label_url, r.started_at, r.finished_at,
+              r.status, r.events_new, r.error,
               (SELECT COUNT(*) FROM scrape_run_events e WHERE e.run_id = r.id)
                 AS events_fetched
        FROM scrape_runs r
@@ -1141,6 +1233,7 @@ export function recentScrapeRuns(limit = 50): ScrapeRun[] {
     id: number;
     kind: ScrapeRunKind;
     label: string | null;
+    label_url: string | null;
     started_at: number;
     finished_at: number | null;
     status: ScrapeRunStatus;
@@ -1152,6 +1245,7 @@ export function recentScrapeRuns(limit = 50): ScrapeRun[] {
     id: r.id,
     kind: r.kind,
     label: r.label,
+    labelUrl: r.label_url,
     startedAt: r.started_at,
     finishedAt: r.finished_at,
     status: r.status,
