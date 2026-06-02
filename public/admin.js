@@ -222,6 +222,9 @@ function sourceCard(src) {
           ? `zapisano ✓ (+${r.tagged} / −${r.untagged} powiązań)`
           : "zapisano ✓",
       );
+      // The save tagged/detagged this source's events server-side; refresh the
+      // (lazy-loaded) event list so its per-event chips stay in sync.
+      if (loaded) loadEvents();
     } catch (err) {
       note(err.message, true);
     } finally {
@@ -263,26 +266,29 @@ function sourceCard(src) {
   eventsBox.className = "events-box hidden";
   const caret = head.querySelector(".expand-caret");
   let loaded = false;
+  // Fetch (or re-fetch) the source's events and rebuild the rows. Also used to
+  // refresh after a group-tag change so per-event chips stay current.
+  async function loadEvents() {
+    eventsBox.innerHTML = '<p class="row-status">Wczytuję…</p>';
+    try {
+      const events = await api(
+        "GET",
+        `/api/admin/sources/events?url=${encodeURIComponent(src.url)}`,
+      );
+      eventsBox.innerHTML = "";
+      for (const ev of events) eventsBox.appendChild(eventRow(ev));
+      loaded = true;
+    } catch (err) {
+      eventsBox.innerHTML = `<p class="row-status" style="color:#c0392b">${escapeHtml(err.message)}</p>`;
+      loaded = false;
+    }
+  }
   async function toggleEvents() {
     if (src.count === 0) return;
     const willOpen = eventsBox.classList.contains("hidden");
     eventsBox.classList.toggle("hidden");
     if (caret) caret.textContent = willOpen ? "▾" : "▸";
-    if (willOpen && !loaded) {
-      loaded = true;
-      eventsBox.innerHTML = '<p class="row-status">Wczytuję…</p>';
-      try {
-        const events = await api(
-          "GET",
-          `/api/admin/sources/events?url=${encodeURIComponent(src.url)}`,
-        );
-        eventsBox.innerHTML = "";
-        for (const ev of events) eventsBox.appendChild(eventRow(ev));
-      } catch (err) {
-        eventsBox.innerHTML = `<p class="row-status" style="color:#c0392b">${escapeHtml(err.message)}</p>`;
-        loaded = false;
-      }
-    }
+    if (willOpen && !loaded) await loadEvents();
   }
   // The whole card toggles the event list — except clicks on the interactive
   // controls (links, buttons, the active checkbox, the tag editor) and inside
