@@ -173,9 +173,8 @@ function sourceCard(src) {
   const card = document.createElement("div");
   card.className = "source-card";
 
-  // Working copy of the tags so edits aren't committed until Save/Apply.
+  // Working copy of the source's default tags; edits persist live (below).
   const tags = [...src.tags];
-  let dirty = false;
 
   const rowStatus = document.createElement("span");
   rowStatus.className = "row-status";
@@ -199,18 +198,47 @@ function sourceCard(src) {
   const body = document.createElement("div");
   body.className = "source-body";
 
+  // Live tag box: every add/remove saves the group's default tags AND
+  // tags/detags all its events immediately. Edits are serialized so a fast
+  // add-then-remove can't race.
+  let saving = false;
+  let pending = false;
+  async function persistTags() {
+    if (saving) {
+      pending = true;
+      return;
+    }
+    saving = true;
+    note("zapisuję…");
+    try {
+      const r = await api("POST", "/api/admin/sources/set-tags", {
+        url: src.url,
+        tags,
+      });
+      src.tags = [...r.tags];
+      note(
+        r.tagged || r.untagged
+          ? `zapisano ✓ (+${r.tagged} / −${r.untagged} powiązań)`
+          : "zapisano ✓",
+      );
+    } catch (err) {
+      note(err.message, true);
+    } finally {
+      saving = false;
+      if (pending) {
+        pending = false;
+        persistTags();
+      }
+    }
+  }
+
   const tagBox = document.createElement("div");
   tagBox.className = "tag-editor";
   const tagLabel = document.createElement("label");
   tagLabel.className = "tag-editor-label";
-  tagLabel.textContent = "Tagi grupy (nowe wydarzenia dziedziczą je automatycznie)";
-  tagBox.append(
-    tagLabel,
-    chipEditor(tags, () => {
-      dirty = true;
-      note("niezapisane zmiany");
-    }),
-  );
+  tagLabel.textContent =
+    "Tagi grupy (dodanie/usunięcie od razu taguje/odznacza jej wydarzenia)";
+  tagBox.append(tagLabel, chipEditor(tags, persistTags));
 
   const buttons = document.createElement("div");
   buttons.className = "source-buttons";
@@ -222,14 +250,6 @@ function sourceCard(src) {
   activeCb.checked = src.active;
   activeLabel.append(activeCb, document.createTextNode("aktywna"));
 
-  const saveBtn = document.createElement("button");
-  saveBtn.className = "btn btn-primary";
-  saveBtn.textContent = "Zapisz tagi";
-
-  const applyBtn = document.createElement("button");
-  applyBtn.className = "btn";
-  applyBtn.textContent = `Otaguj ${src.count} wydarzeń`;
-
   const eventsBtn = document.createElement("button");
   eventsBtn.className = "btn";
   eventsBtn.textContent = `▸ Wydarzenia (${src.count})`;
@@ -239,7 +259,7 @@ function sourceCard(src) {
   delBtn.className = "btn btn-danger";
   delBtn.textContent = "Usuń";
 
-  buttons.append(activeLabel, saveBtn, applyBtn, eventsBtn, delBtn, rowStatus);
+  buttons.append(activeLabel, eventsBtn, delBtn, rowStatus);
 
   // Collapsible per-event list, lazy-loaded on first expand.
   const eventsBox = document.createElement("div");
@@ -269,44 +289,18 @@ function sourceCard(src) {
   body.append(tagBox, buttons);
   card.append(head, urlEl, body, eventsBox);
 
-  // Persist label/type/active/tags defaults.
-  async function save() {
-    saveBtn.disabled = true;
+  // The active toggle persists on its own (tags persist live via the box above).
+  activeCb.addEventListener("change", async () => {
     try {
       await api("POST", "/api/admin/sources", {
         url: src.url,
-        type: src.type,
         active: activeCb.checked,
-        tags,
       });
-      src.tags = [...tags];
       src.active = activeCb.checked;
-      dirty = false;
       note("zapisano ✓");
     } catch (err) {
+      activeCb.checked = src.active; // revert the toggle on failure
       note(err.message, true);
-    } finally {
-      saveBtn.disabled = false;
-    }
-  }
-
-  saveBtn.addEventListener("click", save);
-  activeCb.addEventListener("change", save);
-
-  // Apply the current tags to all of this source's existing events.
-  applyBtn.addEventListener("click", async () => {
-    applyBtn.disabled = true;
-    try {
-      if (dirty) await save();
-      const r = await api("POST", "/api/admin/sources/apply-tags", {
-        url: src.url,
-        tags,
-      });
-      note(`dodano ${r.applied} powiązań tagów ✓`);
-    } catch (err) {
-      note(err.message, true);
-    } finally {
-      applyBtn.disabled = false;
     }
   });
 

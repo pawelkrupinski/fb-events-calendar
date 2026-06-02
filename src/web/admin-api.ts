@@ -166,6 +166,41 @@ export function clearTag(input: unknown): { removed: number } {
   return { removed: removeTagFromSource(normalizeUrl(parsed.data.url), parsed.data.tag.trim()) };
 }
 
+const setTagsSchema = z.object({
+  url: z.string().min(1),
+  tags: z.array(z.string()).max(50),
+});
+
+/**
+ * Reconcile a source's default tags to exactly `tags`, and mirror the change
+ * onto its events: tags newly added are applied to every event of the source,
+ * tags removed are stripped from those events. This makes the group tag box
+ * live — adding/removing a chip immediately tags/detags the group's events,
+ * with no separate save/apply step. Returns the new set + (event,tag) rows
+ * added/removed.
+ */
+export function setSourceTags(
+  input: unknown,
+  nowTs: number,
+): { tags: string[]; tagged: number; untagged: number } {
+  const parsed = setTagsSchema.safeParse(input);
+  if (!parsed.success) throw new BadRequest("Invalid input.");
+  const url = normalizeUrl(parsed.data.url);
+  const src = getSource(url);
+  if (!src) throw new BadRequest("Unknown source.");
+  const next = normalizeTags(parsed.data.tags);
+  const has = (arr: string[], t: string) =>
+    arr.some((x) => x.toLowerCase() === t.toLowerCase());
+  const added = next.filter((t) => !has(src.tags, t));
+  const removed = src.tags.filter((t) => !has(next, t));
+  upsertSource(url, { tags: next }, nowTs);
+  let tagged = 0;
+  for (const t of added) tagged += applyTagsToSource(url, [t]);
+  let untagged = 0;
+  for (const t of removed) untagged += removeTagFromSource(url, t);
+  return { tags: next, tagged, untagged };
+}
+
 // ── Per-event tagging ──────────────────────────────────────────────────────
 
 /** One event in the admin's unfolded source list. */

@@ -27,6 +27,7 @@ const {
   saveSource,
   removeSource,
   applyTags,
+  setSourceTags,
   adminListSources,
   listSourceEvents,
   saveEventTags,
@@ -209,5 +210,45 @@ describe("least-recently-scraped ordering", () => {
   it("activeSources carries lastScrapedAt for ordering whole-run", () => {
     const a = activeSources().find((s) => s.url === A)!;
     expect(a.lastScrapedAt).toBe(7000);
+  });
+});
+
+describe("setSourceTags (live reconcile)", () => {
+  const S = "https://www.facebook.com/groups/reconcile/";
+
+  beforeAll(() => {
+    // Distinct (title, start) so the recurring-occurrence dedupe keeps them as
+    // two separate rows.
+    upsertEvents([
+      ev({ fbid: "r1", source: S, title: "R one", startTs: NOW }),
+      ev({ fbid: "r2", source: S, title: "R two", startTs: NOW + 7200 }),
+    ]);
+    upsertSource(S, { type: "group" }, NOW);
+  });
+
+  it("adding tags saves the defaults AND tags every event", () => {
+    const r = setSourceTags({ url: S, tags: [" a ", "a", "b"] }, NOW);
+    expect(r.tags).toEqual(["a", "b"]); // trimmed + deduped
+    expect(r.tagged).toBe(4); // 2 events × 2 tags
+    expect(r.untagged).toBe(0);
+    expect(getSource(S)!.tags).toEqual(["a", "b"]); // stored default updated
+  });
+
+  it("removing a tag detags the events; the same call can add another", () => {
+    const r = setSourceTags({ url: S, tags: ["a", "c"] }, NOW); // drop b, add c
+    expect(r.tags).toEqual(["a", "c"]);
+    expect(r.tagged).toBe(2); // c → r1, r2
+    expect(r.untagged).toBe(2); // b stripped from r1, r2
+    const tags = listSourceEvents({ url: S }).map((e) => e.tags.sort());
+    expect(tags).toEqual([
+      ["a", "c"],
+      ["a", "c"],
+    ]);
+  });
+
+  it("rejects an unknown source", () => {
+    expect(() =>
+      setSourceTags({ url: "https://www.facebook.com/groups/nope/", tags: ["x"] }, NOW),
+    ).toThrow();
   });
 });

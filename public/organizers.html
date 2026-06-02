@@ -29,6 +29,32 @@
         <span id="status" class="admin-status"></span>
       </div>
 
+      <!-- On-demand fetch queue: the job running now + those waiting. -->
+      <section id="queue-panel" class="filters">
+        <div class="filters-head">
+          <button id="queue-toggle" class="filters-toggle" aria-expanded="true">
+            Kolejka pobierania
+            <span id="queue-summary" class="filters-summary"></span>
+          </button>
+        </div>
+        <div id="queue-body" class="filters-body">
+          <div id="queue-list"></div>
+        </div>
+      </section>
+
+      <!-- Events scraped in the last hour. -->
+      <section id="recent-panel" class="filters">
+        <div class="filters-head">
+          <button id="recent-toggle" class="filters-toggle" aria-expanded="true">
+            Pobrane w ostatniej godzinie
+            <span id="recent-summary" class="filters-summary"></span>
+          </button>
+        </div>
+        <div id="recent-body" class="filters-body">
+          <div id="recent-list"></div>
+        </div>
+      </section>
+
       <div id="organizers"></div>
     </main>
 

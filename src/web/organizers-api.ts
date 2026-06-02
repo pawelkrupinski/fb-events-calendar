@@ -6,11 +6,12 @@ import {
   applyTagsToOrganizer,
   removeTagFromOrganizer,
   eventsForOrganizer,
+  eventsScrapedSince,
   listSources,
   getSource,
   upsertSource,
 } from "../db.js";
-import { triggerSync, triggerFetch, isScraping } from "../cron.js";
+import { triggerSync, enqueueFetch, getFetchStatus, isScraping } from "../cron.js";
 import type { Source } from "../models.js";
 import {
   BadRequest,
@@ -73,24 +74,37 @@ export function listOrganizerEvents(query: unknown): AdminEvent[] {
 const saveTagsSchema = z.object({
   id: z.string().min(1),
   tags: z.array(z.string()).max(50),
-  /** When true, also materialize the new tags onto this organizer's events. */
-  apply: z.boolean().optional(),
 });
 
-/** Set an organizer's default tags (optionally applying them to its events). */
+/**
+ * Reconcile an organizer's default tags to exactly `tags`, and mirror the
+ * change onto its events: tags newly added are applied to every event it hosts,
+ * tags removed are stripped from those events. This makes the tag box live —
+ * adding/removing a chip immediately tags/detags the organizer's events, with
+ * no separate save/apply step. Returns the new set + how many (event,tag) rows
+ * were added/removed.
+ */
 export function saveOrganizerTags(input: unknown): {
   id: string;
   tags: string[];
-  applied: number;
+  tagged: number;
+  untagged: number;
 } {
   const parsed = saveTagsSchema.safeParse(input);
   if (!parsed.success) throw new BadRequest("Invalid input.");
-  const tags = setOrganizerTags(parsed.data.id, normalizeTags(parsed.data.tags));
-  if (tags === null) throw new BadRequest("Unknown organizer.");
-  const applied = parsed.data.apply
-    ? applyTagsToOrganizer(parsed.data.id, tags)
-    : 0;
-  return { id: parsed.data.id, tags, applied };
+  const org = getOrganizer(parsed.data.id);
+  if (!org) throw new BadRequest("Unknown organizer.");
+  const next = normalizeTags(parsed.data.tags);
+  const has = (arr: string[], t: string) =>
+    arr.some((x) => x.toLowerCase() === t.toLowerCase());
+  const added = next.filter((t) => !has(org.tags, t));
+  const removed = org.tags.filter((t) => !has(next, t));
+  setOrganizerTags(parsed.data.id, next);
+  let tagged = 0;
+  for (const t of added) tagged += applyTagsToOrganizer(parsed.data.id, [t]);
+  let untagged = 0;
+  for (const t of removed) untagged += removeTagFromOrganizer(parsed.data.id, t);
+  return { id: parsed.data.id, tags: next, tagged, untagged };
 }
 
 const applySchema = z.object({
@@ -151,19 +165,21 @@ export function addOrganizerSource(
 const fetchEventsSchema = z.object({ id: z.string().min(1) });
 
 /**
- * Scrape all of an organizer's events right now, on demand — visit its own
- * events page and upsert what it yields (multi-date events expand to one row per
- * date). Unlike {@link addOrganizerSource} this does NOT add the organizer to
- * the watchlist; it's a one-off fetch. The organizer's tags are carried so they
- * get applied to the freshly-scraped events. Runs in the background under the
- * shared scrape lock; `started` is false when a scrape is already in flight.
+ * Queue an on-demand scrape of all an organizer's events — visit its own events
+ * page and upsert what it yields (multi-date events expand to one row per date).
+ * Unlike {@link addOrganizerSource} this does NOT add the organizer to the
+ * watchlist; it's a one-off fetch. The organizer's tags are carried so they get
+ * applied to the freshly-scraped events. Jobs run one at a time in the
+ * background, so clicking several "fetch" buttons lines them up. `queued` is
+ * false when this organizer is already running or already in the queue.
  */
 export function fetchOrganizerEvents(
   input: unknown,
   nowTs: number,
 ): {
   url: string;
-  started: boolean;
+  queued: boolean;
+  position: number;
   scraping: boolean;
 } {
   const parsed = fetchEventsSchema.safeParse(input);
@@ -193,6 +209,41 @@ export function fetchOrganizerEvents(
     createdAt: existing?.createdAt ?? nowTs,
     lastScrapedAt: existing?.lastScrapedAt ?? 0,
   };
-  const started = triggerFetch([source]);
-  return { url, started, scraping: isScraping() };
+  const { queued, position } = enqueueFetch({
+    id: parsed.data.id,
+    label: org.name,
+    url,
+    source,
+    enqueuedAt: nowTs,
+  });
+  return { url, queued, position, scraping: isScraping() };
+}
+
+/** Current fetch queue (job running now + those waiting), for the UI. */
+export function getFetchQueue(): ReturnType<typeof getFetchStatus> {
+  return getFetchStatus();
+}
+
+/** An event in the "recently fetched" panel. */
+export interface RecentEvent extends AdminEvent {
+  /** The source URL it was scraped from. */
+  source: string;
+  /** When it was last upserted (epoch seconds). */
+  scrapedAt: number;
+}
+
+/**
+ * Events upserted within the last hour (newest scrape first), for the
+ * organizers page's "fetched in the last hour" panel.
+ */
+export function recentlyFetchedEvents(nowTs: number): RecentEvent[] {
+  return eventsScrapedSince(nowTs - 3600).map((e) => ({
+    fbid: e.fbid,
+    title: e.title,
+    start: new Date(e.startTs * 1000).toISOString(),
+    url: e.url,
+    tags: e.tags,
+    source: e.source,
+    scrapedAt: e.scrapedAt,
+  }));
 }

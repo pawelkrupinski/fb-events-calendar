@@ -3,6 +3,8 @@ import { config } from "./config.js";
 import { runScrape, syncWatchlist, scrapeSourcesOnce } from "./scraper/run.js";
 import type { Source } from "./models.js";
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 let running = false;
 
 /** Whether a scrape (cron or admin-triggered) is currently in flight. */
@@ -47,16 +49,84 @@ export function triggerSync(): boolean {
   return true;
 }
 
+// ── On-demand fetch queue ────────────────────────────────────────────────────
+
+/** One queued on-demand organizer fetch. */
+export interface FetchJob {
+  /** Organizer id — also the dedupe key (an organizer queues at most once). */
+  id: string;
+  /** Display label (organizer name) for the queue UI. */
+  label: string;
+  url: string;
+  source: Source;
+  enqueuedAt: number;
+}
+
+const fetchQueue: FetchJob[] = [];
+let currentFetch: { job: FetchJob; startedAt: number } | null = null;
+let draining = false;
+
+/** Snapshot of the fetch queue (the job running now + those still waiting). */
+export function getFetchStatus(): {
+  current: { id: string; label: string; url: string; startedAt: number } | null;
+  pending: Array<{ id: string; label: string; url: string; enqueuedAt: number }>;
+} {
+  return {
+    current: currentFetch
+      ? {
+          id: currentFetch.job.id,
+          label: currentFetch.job.label,
+          url: currentFetch.job.url,
+          startedAt: currentFetch.startedAt,
+        }
+      : null,
+    pending: fetchQueue.map((j) => ({
+      id: j.id,
+      label: j.label,
+      url: j.url,
+      enqueuedAt: j.enqueuedAt,
+    })),
+  };
+}
+
 /**
- * Kick off a one-off, on-demand scrape of the given sources (e.g. the
- * organizers page's "fetch all their events" button) in the background, sharing
- * the cron lock. Returns whether it started (false = a scrape is already
- * running). Does not add the sources to the watchlist.
+ * Queue an on-demand organizer fetch. Jobs run one at a time in the background,
+ * each waiting out any other scrape (cron tick / admin sync) that holds the
+ * lock — so clicking several "fetch" buttons lines them up instead of refusing
+ * all but the first. An organizer already running or already queued is not
+ * added again. Returns whether it was newly queued and its 1-based position
+ * among the pending jobs (0 = it's the one running now).
  */
-export function triggerFetch(sources: Source[]): boolean {
-  if (running) return false;
-  void guarded("organizer-fetch", () => scrapeSourcesOnce(sources));
-  return true;
+export function enqueueFetch(job: FetchJob): { queued: boolean; position: number } {
+  if (currentFetch?.job.id === job.id) return { queued: false, position: 0 };
+  const existing = fetchQueue.findIndex((j) => j.id === job.id);
+  if (existing !== -1) return { queued: false, position: existing + 1 };
+  fetchQueue.push(job);
+  void drainFetchQueue();
+  return { queued: true, position: fetchQueue.length };
+}
+
+/** Drain the queue sequentially, yielding to any in-progress cron/sync scrape. */
+async function drainFetchQueue(): Promise<void> {
+  if (draining) return;
+  draining = true;
+  try {
+    while (fetchQueue.length > 0) {
+      // Wait out any other scrape holding the shared lock before claiming it.
+      while (running) await sleep(1000);
+      const job = fetchQueue.shift()!;
+      currentFetch = { job, startedAt: Math.floor(Date.now() / 1000) };
+      try {
+        await guarded(`organizer-fetch:${job.label}`, () =>
+          scrapeSourcesOnce([job.source]),
+        );
+      } finally {
+        currentFetch = null;
+      }
+    }
+  } finally {
+    draining = false;
+  }
 }
 
 /**

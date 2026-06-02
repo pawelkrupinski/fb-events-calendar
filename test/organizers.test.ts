@@ -109,32 +109,41 @@ describe("organizer persistence + listing", () => {
   });
 });
 
-describe("organizer tags", () => {
-  it("saves tags and applies them to the organizer's events", () => {
-    const saved = setOrganizerTags("o1", [" jazz ", "jazz", "live"]);
-    expect(saved).toEqual(["jazz", "live"]); // trimmed + deduped
-    expect(getOrganizer("o1")!.tags).toEqual(["jazz", "live"]);
-
-    const r = applyOrganizerTags({ id: "o1" }); // uses stored tags
-    expect(r.applied).toBe(4); // 2 events × 2 tags
-    const byId = Object.fromEntries(
+describe("organizer tags (live reconcile)", () => {
+  const tagsOf = () =>
+    Object.fromEntries(
       eventsForSource("https://www.facebook.com/groups/g/").map((e) => [
         e.fbid,
         e.tags.sort(),
       ]),
     );
+
+  it("adding tags saves defaults AND tags all the organizer's events at once", () => {
+    const r = saveOrganizerTags({ id: "o1", tags: [" jazz ", "jazz", "live"] });
+    expect(r.tags).toEqual(["jazz", "live"]); // trimmed + deduped
+    expect(r.tagged).toBe(4); // 2 events × 2 added tags
+    expect(r.untagged).toBe(0);
+    expect(getOrganizer("o1")!.tags).toEqual(["jazz", "live"]);
+    const byId = tagsOf();
     expect(byId.e1).toEqual(["jazz", "live"]);
     expect(byId.e3).toEqual([]); // o2's event untouched
   });
 
-  it("applyAllOrganizerTags materializes every organizer's tags", () => {
-    saveOrganizerTags({ id: "o2", tags: ["folk"] });
-    const inserted = applyAllOrganizerTags();
-    expect(inserted).toBe(1); // only e3 gains "folk" (o1's already applied)
-    const e3 = eventsForSource("https://www.facebook.com/groups/g/").find(
-      (e) => e.fbid === "e3",
-    )!;
-    expect(e3.tags).toEqual(["folk"]);
+  it("removing a tag detags the events; the same call can add another", () => {
+    // Drop "jazz", add "swing" in one set.
+    const r = saveOrganizerTags({ id: "o1", tags: ["live", "swing"] });
+    expect(r.tags).toEqual(["live", "swing"]);
+    expect(r.tagged).toBe(2); // swing → e1, e2
+    expect(r.untagged).toBe(2); // jazz stripped from e1, e2
+    expect(getOrganizer("o1")!.tags).toEqual(["live", "swing"]);
+    expect(tagsOf().e1).toEqual(["live", "swing"]); // jazz gone, swing added
+  });
+
+  it("applyAllOrganizerTags re-materializes stored defaults (already live → 0)", () => {
+    const r = saveOrganizerTags({ id: "o2", tags: ["folk"] }); // applies folk→e3 now
+    expect(r.tagged).toBe(1);
+    expect(tagsOf().e3).toEqual(["folk"]);
+    expect(applyAllOrganizerTags()).toBe(0); // nothing new — already applied live
   });
 
   it("rejects unknown organizer ids", () => {

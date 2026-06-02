@@ -8,6 +8,7 @@ import {
   removeSource,
   applyTags,
   clearTag,
+  setSourceTags,
   listSourceEvents,
   saveEventTags,
 } from "./admin-api.js";
@@ -18,6 +19,8 @@ import {
   applyOrganizerTags,
   addOrganizerSource,
   fetchOrganizerEvents,
+  getFetchQueue,
+  recentlyFetchedEvents,
 } from "./organizers-api.js";
 import { triggerSync, isScraping } from "../cron.js";
 
@@ -82,6 +85,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     guard(reply, () => clearTag(req.body)),
   );
 
+  // Reconcile a source's default tags + tag/detag its events (body: { url, tags }).
+  app.post("/api/admin/sources/set-tags", async (req, reply) =>
+    guard(reply, () => setSourceTags(req.body, now())),
+  );
+
   // A source's events (newest first) with their tags, for per-event tagging.
   app.get<{ Querystring: { url?: string } }>(
     "/api/admin/sources/events",
@@ -128,5 +136,13 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // Scrape all of an organizer's events on demand, once (body: { id }).
   app.post("/api/admin/organizers/fetch-events", async (req, reply) =>
     guard(reply, () => fetchOrganizerEvents(req.body, now())),
+  );
+
+  // The on-demand fetch queue (job running now + those waiting).
+  app.get("/api/admin/organizers/fetch-queue", async () => getFetchQueue());
+
+  // Events upserted in the last hour, for the "recently fetched" panel.
+  app.get("/api/admin/organizers/recent-events", async () =>
+    recentlyFetchedEvents(now()),
   );
 }

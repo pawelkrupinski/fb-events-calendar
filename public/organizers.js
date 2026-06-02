@@ -169,7 +169,6 @@ function organizerCard(org) {
   card.className = "source-card";
 
   const tags = [...org.tags];
-  let dirty = false;
 
   const rowStatus = document.createElement("span");
   rowStatus.className = "row-status";
@@ -199,30 +198,50 @@ function organizerCard(org) {
   const body = document.createElement("div");
   body.className = "source-body";
 
+  // Live tag box: every add/remove immediately saves the organizer's default
+  // tags AND tags/detags all its events — no separate save/apply step. Edits
+  // are serialized so a fast add-then-remove can't race.
+  let saving = false;
+  let pending = false;
+  async function persistTags() {
+    if (saving) {
+      pending = true;
+      return;
+    }
+    saving = true;
+    note("zapisuję…");
+    try {
+      const r = await api("POST", "/api/admin/organizers/tags", {
+        id: org.id,
+        tags,
+      });
+      org.tags = [...r.tags];
+      note(
+        r.tagged || r.untagged
+          ? `zapisano ✓ (+${r.tagged} / −${r.untagged} powiązań)`
+          : "zapisano ✓",
+      );
+    } catch (err) {
+      note(err.message, true);
+    } finally {
+      saving = false;
+      if (pending) {
+        pending = false;
+        persistTags();
+      }
+    }
+  }
+
   const tagBox = document.createElement("div");
   tagBox.className = "tag-editor";
   const tagLabel = document.createElement("label");
   tagLabel.className = "tag-editor-label";
   tagLabel.textContent =
-    "Tagi organizatora (zastosuj, aby otagować jego wydarzenia)";
-  tagBox.append(
-    tagLabel,
-    chipEditor(tags, () => {
-      dirty = true;
-      note("niezapisane zmiany");
-    }),
-  );
+    "Tagi organizatora (dodanie/usunięcie od razu taguje/odznacza jego wydarzenia)";
+  tagBox.append(tagLabel, chipEditor(tags, persistTags));
 
   const buttons = document.createElement("div");
   buttons.className = "source-buttons";
-
-  const saveBtn = document.createElement("button");
-  saveBtn.className = "btn btn-primary";
-  saveBtn.textContent = "Zapisz tagi";
-
-  const applyBtn = document.createElement("button");
-  applyBtn.className = "btn";
-  applyBtn.textContent = `Otaguj ${org.count} wydarzeń`;
 
   const eventsBtn = document.createElement("button");
   eventsBtn.className = "btn";
@@ -241,7 +260,7 @@ function organizerCard(org) {
   addBtn.disabled = org.isSource || !org.url;
   if (!org.url && !org.isSource) addBtn.title = "Brak linku do profilu";
 
-  buttons.append(saveBtn, applyBtn, eventsBtn, fetchBtn, addBtn, rowStatus);
+  buttons.append(eventsBtn, fetchBtn, addBtn, rowStatus);
 
   // Collapsible per-event list, lazy-loaded on first expand.
   const eventsBox = document.createElement("div");
@@ -271,46 +290,7 @@ function organizerCard(org) {
   body.append(tagBox, buttons);
   card.append(head, urlEl, body, eventsBox);
 
-  // Persist the organizer's default tags.
-  async function save() {
-    saveBtn.disabled = true;
-    try {
-      const r = await api("POST", "/api/admin/organizers/tags", {
-        id: org.id,
-        tags,
-      });
-      tags.length = 0;
-      tags.push(...r.tags);
-      org.tags = [...r.tags];
-      dirty = false;
-      note("zapisano ✓");
-    } catch (err) {
-      note(err.message, true);
-    } finally {
-      saveBtn.disabled = false;
-    }
-  }
-
-  saveBtn.addEventListener("click", save);
-
-  // Apply the current tags to all of this organizer's events.
-  applyBtn.addEventListener("click", async () => {
-    applyBtn.disabled = true;
-    try {
-      if (dirty) await save();
-      const r = await api("POST", "/api/admin/organizers/apply-tags", {
-        id: org.id,
-        tags,
-      });
-      note(`dodano ${r.applied} powiązań tagów ✓`);
-    } catch (err) {
-      note(err.message, true);
-    } finally {
-      applyBtn.disabled = false;
-    }
-  });
-
-  // Scrape all of this organizer's events right now (one-off, no watchlist).
+  // Queue a scrape of all this organizer's events (one-off, no watchlist).
   fetchBtn.addEventListener("click", async () => {
     fetchBtn.disabled = true;
     try {
@@ -318,10 +298,13 @@ function organizerCard(org) {
         id: org.id,
       });
       note(
-        r.started
-          ? "pobieranie uruchomione ✓ (odśwież stronę za chwilę)"
-          : "pobieranie już trwa — spróbuj ponownie później",
+        !r.queued
+          ? "już w kolejce / w trakcie pobierania"
+          : r.position === 0
+            ? "pobieranie rozpoczęte ✓"
+            : `dodano do kolejki ✓ (pozycja ${r.position})`,
       );
+      refreshFetchStatus(); // reflect the new queue entry immediately
     } catch (err) {
       note(err.message, true);
     } finally {
@@ -352,6 +335,103 @@ function organizerCard(org) {
   return card;
 }
 
+// ── Fetch queue + recently-fetched panels ─────────────────────────────────────
+const TIME_FMT = new Intl.DateTimeFormat("pl-PL", {
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+/** Short label for a source/profile URL — the path after the FB host. */
+function shortUrl(url) {
+  return String(url || "")
+    .replace(/^https?:\/\/(www\.)?facebook\.com\//i, "")
+    .replace(/\/+$/, "");
+}
+
+function queueRow(badge, label, url) {
+  const row = document.createElement("div");
+  row.className = "event-row";
+  const meta = document.createElement("div");
+  meta.className = "event-row-meta";
+  meta.innerHTML =
+    `<span class="event-row-date">${escapeHtml(badge)}</span> ` +
+    `<span class="event-row-title">${escapeHtml(label || shortUrl(url))}</span>`;
+  row.append(meta);
+  return row;
+}
+
+function renderQueue(status) {
+  const list = document.getElementById("queue-list");
+  const summary = document.getElementById("queue-summary");
+  const pending = status.pending || [];
+  const parts = [];
+  if (status.current) parts.push("pobieranie w toku");
+  if (pending.length) parts.push(`${pending.length} w kolejce`);
+  summary.textContent = parts.length ? `(${parts.join(", ")})` : "(bezczynna)";
+
+  list.innerHTML = "";
+  if (!status.current && pending.length === 0) {
+    list.innerHTML = '<p class="row-status">Brak aktywnych pobrań.</p>';
+    return;
+  }
+  if (status.current) {
+    list.appendChild(queueRow("▶ teraz", status.current.label, status.current.url));
+  }
+  pending.forEach((j, i) => {
+    list.appendChild(queueRow(`${i + 1}.`, j.label, j.url));
+  });
+}
+
+function recentRow(ev) {
+  const row = document.createElement("div");
+  row.className = "event-row";
+  const meta = document.createElement("div");
+  meta.className = "event-row-meta";
+  const when = DATE_FMT.format(new Date(ev.start));
+  const title = ev.url
+    ? `<a href="${escapeHtml(ev.url)}" target="_blank" rel="noopener">${escapeHtml(ev.title)}</a>`
+    : escapeHtml(ev.title);
+  const fetched = TIME_FMT.format(new Date(ev.scrapedAt * 1000));
+  meta.innerHTML =
+    `<span class="event-row-date">${escapeHtml(when)}</span> ` +
+    `<span class="event-row-title">${title}</span> ` +
+    `<span class="source-count">${escapeHtml(shortUrl(ev.source))} · pobrano ${escapeHtml(fetched)}</span>`;
+  row.append(meta);
+  return row;
+}
+
+function renderRecent(events) {
+  const list = document.getElementById("recent-list");
+  const summary = document.getElementById("recent-summary");
+  summary.textContent = `(${events.length})`;
+  list.innerHTML = "";
+  if (events.length === 0) {
+    list.innerHTML = '<p class="row-status">Nic nie pobrano w ostatniej godzinie.</p>';
+    return;
+  }
+  for (const ev of events) list.appendChild(recentRow(ev));
+}
+
+// Was the queue active on the previous poll? Used to refresh the organizer list
+// (its event counts) once a fetch finishes and the queue goes idle.
+let queueWasActive = false;
+
+async function refreshFetchStatus() {
+  try {
+    const [queue, recent] = await Promise.all([
+      api("GET", "/api/admin/organizers/fetch-queue"),
+      api("GET", "/api/admin/organizers/recent-events"),
+    ]);
+    renderQueue(queue);
+    renderRecent(recent);
+    const active = !!queue.current || (queue.pending || []).length > 0;
+    if (queueWasActive && !active) loadOrganizers(); // counts changed — reload
+    queueWasActive = active;
+  } catch {
+    /* transient — keep the last good render */
+  }
+}
+
 // ── Page wiring ───────────────────────────────────────────────────────────────
 async function loadOrganizers() {
   const container = document.getElementById("organizers");
@@ -372,6 +452,16 @@ async function loadOrganizers() {
   setStatus(`${organizers.length} organizatorów`);
 }
 
+// Collapse/expand a panel by toggle/body element ids (matches the calendar).
+function wirePanelToggle(toggleId, bodyId) {
+  const toggle = document.getElementById(toggleId);
+  const body = document.getElementById(bodyId);
+  toggle.addEventListener("click", () => {
+    const open = body.classList.toggle("collapsed");
+    toggle.setAttribute("aria-expanded", String(!open));
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   const darkEl = document.getElementById("dark-mode");
   darkEl.checked = darkMode;
@@ -381,5 +471,11 @@ document.addEventListener("DOMContentLoaded", () => {
     document.documentElement.classList.toggle("dark", darkMode);
   });
 
+  wirePanelToggle("queue-toggle", "queue-body");
+  wirePanelToggle("recent-toggle", "recent-body");
+
   loadOrganizers();
+  refreshFetchStatus();
+  // Poll the queue + recently-fetched panels so they update live as jobs run.
+  setInterval(refreshFetchStatus, 5000);
 });

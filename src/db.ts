@@ -777,6 +777,23 @@ export function eventsForOrganizer(id: string): AppEvent[] {
 }
 
 /**
+ * Events upserted at or after `sinceTs` (epoch seconds), most-recently-scraped
+ * first. Drives the organizers page's "fetched in the last hour" panel.
+ */
+export function eventsScrapedSince(sinceTs: number): AppEvent[] {
+  const d = getDb();
+  const rows = d
+    .prepare(
+      `SELECT * FROM events WHERE scraped_at >= :since
+       ORDER BY scraped_at DESC, start_ts DESC`,
+    )
+    .all({ since: sinceTs }) as unknown as EventRow[];
+  const events = rows.map(fromRow);
+  attachTags(events);
+  return events;
+}
+
+/**
  * Replace one event's tags with exactly `tags` (set semantics) — adds the
  * missing ones, removes the rest. Used by the admin per-event tag editor.
  * Returns the resulting tag set.
