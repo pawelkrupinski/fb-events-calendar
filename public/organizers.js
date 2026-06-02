@@ -261,16 +261,23 @@ function organizerCard(org) {
   const ignoreBtn = document.createElement("button");
   ignoreBtn.className = "btn btn-danger";
 
-  // Reflect observe + ignore state on the head badge and the buttons.
+  // Reflect observe + ignore state on the head badge and the buttons. Watched
+  // state is shown with a star: hollow ☆ when not watched, filled gold ★ when
+  // watched (on the button and as a head badge), so it reads at a glance.
   function renderState() {
-    observedBadge.textContent = org.ignored
+    observedBadge.innerHTML = org.ignored
       ? "🚫 ignorowany"
       : org.isSource
-        ? "obserwowany ✓"
+        ? '<span class="star on" aria-hidden="true">★</span>'
         : "";
-    addBtn.textContent = org.isSource
-      ? "Przestań obserwować"
-      : "Dodaj do obserwowanych";
+    addBtn.innerHTML = org.isSource
+      ? '<span class="star on" aria-hidden="true">★</span> Obserwujesz'
+      : '<span class="star" aria-hidden="true">☆</span> Obserwuj';
+    addBtn.title = !org.url
+      ? "Brak linku do profilu"
+      : org.isSource
+        ? "Kliknij, aby przestać obserwować"
+        : "Dodaj do obserwowanych";
     ignoreBtn.textContent = org.ignored ? "Przywróć" : "Ignoruj";
     // An ignored organizer has no events and shouldn't be fetched/watched.
     fetchBtn.disabled = !org.url || org.ignored;

@@ -378,9 +378,16 @@ async function buildFilters(onChange) {
     cb.type = "checkbox";
     cb.checked = !disabled.has(s.source);
     cb.dataset.source = s.source;
-    const text = document.createElement("span");
+    // The name links to the group/organizer on Facebook. It sits inside the
+    // <label>, but clicking an interactive descendant (a link) doesn't toggle
+    // the checkbox (HTML label spec), so filtering still works.
+    const text = document.createElement("a");
     text.className = "filter-label";
     text.textContent = s.label;
+    text.href = s.source;
+    text.target = "_blank";
+    text.rel = "noopener";
+    text.title = `Otwórz na Facebooku: ${s.label}`;
     const count = document.createElement("span");
     count.className = "filter-count";
     count.textContent = s.count;
@@ -604,10 +611,11 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Initial draw, then refetch whenever the group/tag selection changes.
+  // Initial draw, then refetch whenever the group/tag/city selection changes.
   refresh();
   buildFilters(() => refresh());
   buildTagFilters(() => refresh());
+  buildCityFilters(() => refresh());
 
   // Collapse/expand a filter panel by toggle/body element ids.
   function wirePanelToggle(toggleId, bodyId) {
@@ -620,4 +628,5 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   wirePanelToggle("filters-toggle", "filters-body");
   wirePanelToggle("tag-filters-toggle", "tag-filters-body");
+  wirePanelToggle("city-filters-toggle", "city-filters-body");
 });

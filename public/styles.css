@@ -257,6 +257,18 @@ main {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* The group name is a link to the source on Facebook. */
+a.filter-label {
+  color: var(--ink);
+  text-decoration: none;
+}
+a.filter-label:hover {
+  color: var(--group);
+  text-decoration: underline;
+}
+html.dark a.filter-label:hover {
+  color: var(--ink);
+}
 
 .filter-count {
   color: var(--muted);
@@ -430,6 +442,16 @@ html.dark .topbar-link {
   font-size: 0.8rem;
   width: 0.9em;
   display: inline-block;
+}
+
+/* Watch/unwatch star: hollow + muted when not watched, filled gold when it is. */
+.star {
+  color: var(--muted);
+  font-size: 1.05em;
+  line-height: 1;
+}
+.star.on {
+  color: #f5b301;
 }
 
 /* Stats page: run-kind pill + run status colours. */
