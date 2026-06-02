@@ -252,3 +252,46 @@ describe("setSourceTags (live reconcile)", () => {
     ).toThrow();
   });
 });
+
+describe("calendar group filter contract", () => {
+  // The calendar builds one checkbox per getSources() entry, keyed by `source`,
+  // and hides an event when its `extendedProps.source` is in the disabled set.
+  // That only works if the two keys are the SAME string — this guards it, plus
+  // the show/hide behaviour of the disabled-set predicate the calendar uses.
+  const F = "https://www.facebook.com/groups/filterkey/";
+
+  beforeAll(() => {
+    upsertSource(F, { type: "group" }, NOW);
+    upsertEvents([
+      ev({ fbid: "fk1", source: F, title: "FK one", startTs: NOW }),
+      ev({ fbid: "fk2", source: F, title: "FK two", startTs: NOW + 7200 }),
+    ]);
+  });
+
+  it("a group's filter key matches its events' source", () => {
+    const keys = new Set(getSources().map((s) => s.source));
+    expect(keys.has(F)).toBe(true); // the calendar renders a checkbox for F
+    const fEvents = inWindow().filter((e) => e.extendedProps.source === F);
+    expect(fEvents.length).toBe(2);
+    // Every one of F's events carries exactly the checkbox's key.
+    expect(fEvents.every((e) => keys.has(e.extendedProps.source))).toBe(true);
+  });
+
+  it("disabling the source hides exactly its events; re-enabling shows them", () => {
+    const events = inWindow();
+    const total = events.length;
+    const fCount = events.filter((e) => e.extendedProps.source === F).length;
+    expect(fCount).toBe(2);
+
+    // Disabled-set filter (the predicate calendar.js's refresh() applies).
+    const disabled = new Set([F]);
+    const hidden = events.filter((e) => !disabled.has(e.extendedProps.source));
+    expect(hidden.some((e) => e.extendedProps.source === F)).toBe(false); // F gone
+    expect(hidden.length).toBe(total - fCount);
+
+    // Re-enabled (empty disabled set) → F's events are back.
+    const shown = events.filter((e) => !new Set().has(e.extendedProps.source));
+    expect(shown.filter((e) => e.extendedProps.source === F).length).toBe(2);
+    expect(shown.length).toBe(total);
+  });
+});

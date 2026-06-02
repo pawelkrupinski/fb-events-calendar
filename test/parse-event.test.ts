@@ -115,6 +115,33 @@ describe("parseEventPage", () => {
     expect(e.coverUrl).toBe("https://img/c.jpg");
   });
 
+  it("rejects a tiny 118x118 thumbnail and falls back to the og:image cover", () => {
+    // An eventless cover otherwise grabs a 118x118 avatar/thumb — the bug that
+    // gave many events the same picture. The real cover is the lookaside og:image.
+    const h = [
+      `<title>T</title>`,
+      `<meta property="og:image" content="https://lookaside.fbsbx.com/lookaside/crawler/media/?media_id=123" />`,
+      `{"start_timestamp":1700000000}`,
+      `{"viewer_image":{"height":118,"width":118,"uri":"https:\\/\\/scontent.xx.fbcdn.net\\/v\\/t39.30808-6\\/681_n.jpg?stp=dst-jpg_p118x118_tt6&oh=x"}}`,
+    ].join("");
+    const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
+    expect(e.coverUrl).toBe(
+      "https://lookaside.fbsbx.com/lookaside/crawler/media/?media_id=123",
+    );
+  });
+
+  it("yields no cover when the only image is a tiny thumbnail", () => {
+    const h = `<title>T</title>{"start_timestamp":1700000000}{"image":{"uri":"https:\\/\\/scontent.xx.fbcdn.net\\/v\\/t39.30808-6\\/707_n.jpg?stp=dst-jpg_p118x118_tt6"}}`;
+    const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
+    expect(e.coverUrl).toBeNull();
+  });
+
+  it("keeps a large (960x960) cover image", () => {
+    const h = `<title>T</title>{"start_timestamp":1700000000}{"viewer_image":{"height":960,"width":960,"uri":"https:\\/\\/img\\/big.jpg?stp=dst-jpg_s960x960_tt6"}}`;
+    const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
+    expect(e.coverUrl).toBe("https://img/big.jpg?stp=dst-jpg_s960x960_tt6");
+  });
+
   it("attaches organizers parsed from event_creator", () => {
     const h = `<title>T</title>{"start_timestamp":1700000000}{"event_creator":{"__typename":"User","name":"Host A","id":"42","profile_picture":{}}}`;
     const e = parseEventPage(h, "T", stub, "s", "group", 1)!;

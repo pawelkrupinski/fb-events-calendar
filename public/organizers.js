@@ -166,7 +166,7 @@ function eventRow(ev) {
 // ── Organizer card ────────────────────────────────────────────────────────────
 function organizerCard(org) {
   const card = document.createElement("div");
-  card.className = "source-card";
+  card.className = "source-card" + (org.count > 0 ? " clickable" : "");
 
   const tags = [...org.tags];
 
@@ -305,8 +305,12 @@ function organizerCard(org) {
       }
     }
   }
-  head.addEventListener("click", (e) => {
-    if (e.target.closest("a")) return; // don't toggle when following a link
+  // The whole card toggles the event list — except clicks on the interactive
+  // controls (links, buttons, the tag editor) and inside the open events list.
+  card.addEventListener("click", (e) => {
+    if (e.target.closest("a, button, input, label, .tag-editor, .events-box")) {
+      return;
+    }
     toggleEvents();
   });
 
@@ -497,23 +501,48 @@ async function refreshFetchStatus() {
 }
 
 // ── Page wiring ───────────────────────────────────────────────────────────────
+let allOrganizers = [];
+
 async function loadOrganizers() {
-  const container = document.getElementById("organizers");
-  container.innerHTML = "";
-  let organizers = [];
   try {
-    organizers = await api("GET", "/api/organizers");
+    allOrganizers = await api("GET", "/api/organizers");
   } catch (err) {
     setStatus(`Nie udało się wczytać organizatorów: ${err.message}`, true);
     return;
   }
-  if (organizers.length === 0) {
+  renderOrganizers();
+}
+
+/** Render the organizer cards filtered by the search box (name + url). */
+function renderOrganizers() {
+  const container = document.getElementById("organizers");
+  const q = (document.getElementById("org-search")?.value || "")
+    .trim()
+    .toLowerCase();
+  const list = q
+    ? allOrganizers.filter((o) =>
+        `${o.name} ${o.url || ""}`.toLowerCase().includes(q),
+      )
+    : allOrganizers;
+
+  container.innerHTML = "";
+  if (allOrganizers.length === 0) {
     container.innerHTML =
       '<p class="admin-status">Brak organizatorów. Po pobraniu wydarzeń (lub po uruchomieniu backfillu) pojawią się tutaj.</p>';
+    setStatus("0 organizatorów");
     return;
   }
-  for (const o of organizers) container.appendChild(organizerCard(o));
-  setStatus(`${organizers.length} organizatorów`);
+  if (list.length === 0) {
+    container.innerHTML =
+      '<p class="admin-status">Brak organizatorów pasujących do wyszukiwania.</p>';
+  } else {
+    for (const o of list) container.appendChild(organizerCard(o));
+  }
+  setStatus(
+    q
+      ? `${list.length} z ${allOrganizers.length} organizatorów`
+      : `${allOrganizers.length} organizatorów`,
+  );
 }
 
 // Collapse/expand a panel by toggle/body element ids (matches the calendar).
@@ -537,6 +566,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   wirePanelToggle("queue-toggle", "queue-body");
   wirePanelToggle("recent-toggle", "recent-body");
+
+  document.getElementById("org-search").addEventListener("input", renderOrganizers);
 
   loadOrganizers();
   refreshFetchStatus();

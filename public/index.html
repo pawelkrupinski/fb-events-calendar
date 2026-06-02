@@ -12,20 +12,10 @@
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <header class="topbar">
-      <h1>Wydarzenia FB</h1>
-      <div class="topbar-right">
-        <a class="topbar-link" href="/organizers.html">👤 Organizatorzy</a>
-        <a class="topbar-link" href="/admin.html">⚙ Grupy i tagi</a>
-        <a class="topbar-link" href="/stats.html">📊 Statystyki</a>
-        <label class="cal-check">
-          <input type="checkbox" id="dark-mode" />
-          Tryb ciemny
-        </label>
-        <div class="legend">
-          <span class="dot dot-group"></span> Grupa
-          <span class="dot dot-organizer"></span> Organizator
-        </div>
+    <header class="topbar" data-page="calendar">
+      <div class="legend">
+        <span class="dot dot-group"></span> Grupa
+        <span class="dot dot-organizer"></span> Organizator
       </div>
     </header>
 
@@ -114,6 +104,7 @@
     </main>
 
     <!-- Toast UI Calendar (latest), same source as ../events-web -->
+    <script src="/nav.js"></script>
     <script src="https://uicdn.toast.com/calendar/latest/toastui-calendar.min.js"></script>
     <script src="/calendar.js"></script>
   </body>

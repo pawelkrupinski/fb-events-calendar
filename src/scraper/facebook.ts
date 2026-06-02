@@ -197,6 +197,21 @@ function firstString(html: string, re: RegExp): string | null {
 }
 
 /**
+ * True when an fbcdn image URL is a tiny thumbnail rather than a real event
+ * cover. Facebook encodes the rendered size in the `stp` param, e.g.
+ * `dst-jpg_p118x118_tt6`. Event pages expose lots of small thumbnails (host
+ * avatars, related-event cards) at sizes like 118×118; grabbing one of those
+ * gives many unrelated events the same wrong picture. Real covers are large
+ * (≥480px) or have no size hint (the `lookaside…/media` og:image). So reject
+ * anything whose largest encoded dimension is under 400px.
+ */
+function isTinyThumb(url: string): boolean {
+  const m = url.match(/[ps](\d{2,4})x(\d{2,4})/);
+  if (!m) return false; // no size hint → assume a full-size image
+  return Math.max(Number(m[1]), Number(m[2])) < 400;
+}
+
+/**
  * Find a profile URL for a given FB id by looking for an `"id":"<id>"..."url":"…"`
  * pair within the same JSON object (no `{}` between them). Skips group/event
  * URLs so a host's personal/page link is returned, never the parent group.
@@ -354,11 +369,16 @@ export function parseEventPage(
   // Cover lives under cover_photo.photo.viewer_image (triple-nested), so match
   // the innermost object directly rather than trying to balance braces:
   // "viewer_image":{"height":..,"width":..,"uri":".."}. Fall back to a plain
-  // "image":{"uri":..} and finally og:image.
+  // "image":{"uri":..} and finally og:image. Take the first candidate that
+  // isn't a tiny thumbnail — an event without a real cover otherwise picks up a
+  // 118×118 avatar/related-event thumb, which is how many events end up sharing
+  // the same wrong picture.
   const cover =
-    firstString(html, /"viewer_image":\{[^{}]*?"uri":"((?:[^"\\]|\\.)*)"/) ??
-    firstString(html, /"image":\{"uri":"((?:[^"\\]|\\.)*)"/) ??
-    metaContent(html, "og:image");
+    [
+      firstString(html, /"viewer_image":\{[^{}]*?"uri":"((?:[^"\\]|\\.)*)"/),
+      firstString(html, /"image":\{"uri":"((?:[^"\\]|\\.)*)"/),
+      metaContent(html, "og:image"),
+    ].find((u): u is string => !!u && !isTinyThumb(u)) ?? null;
 
   // Description lives in event_description.text (may contain \n escapes).
   const description =

@@ -7,18 +7,7 @@
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <header class="topbar">
-      <h1>Grupy i tagi</h1>
-      <div class="topbar-right">
-        <a class="topbar-link" href="/">← Kalendarz</a>
-        <a class="topbar-link" href="/organizers.html">👤 Organizatorzy</a>
-        <a class="topbar-link" href="/stats.html">📊 Statystyki</a>
-        <label class="cal-check">
-          <input type="checkbox" id="dark-mode" />
-          Tryb ciemny
-        </label>
-      </div>
-    </header>
+    <header class="topbar" data-page="admin"></header>
 
     <main>
       <div class="admin-actions">
@@ -56,9 +45,18 @@
         <button type="submit" class="btn btn-primary">Dodaj</button>
       </form>
 
+      <input
+        type="search"
+        id="source-search"
+        class="field search-box"
+        placeholder="Szukaj grupy / organizatora po nazwie lub adresie…"
+        aria-label="Szukaj źródła"
+      />
+
       <div id="sources"></div>
     </main>
 
+    <script src="/nav.js"></script>
     <script src="/admin.js"></script>
   </body>
 </html>

@@ -171,7 +171,7 @@ function eventRow(ev) {
 // ── Source card ─────────────────────────────────────────────────────────────
 function sourceCard(src) {
   const card = document.createElement("div");
-  card.className = "source-card";
+  card.className = "source-card" + (src.count > 0 ? " clickable" : "");
 
   // Working copy of the source's default tags; edits persist live (below).
   const tags = [...src.tags];
@@ -284,8 +284,13 @@ function sourceCard(src) {
       }
     }
   }
-  head.addEventListener("click", (e) => {
-    if (e.target.closest("a")) return; // don't toggle when following a link
+  // The whole card toggles the event list — except clicks on the interactive
+  // controls (links, buttons, the active checkbox, the tag editor) and inside
+  // the open events list.
+  card.addEventListener("click", (e) => {
+    if (e.target.closest("a, button, input, label, .tag-editor, .events-box")) {
+      return;
+    }
     toggleEvents();
   });
 
@@ -332,23 +337,46 @@ function sourceCard(src) {
 }
 
 // ── Page wiring ───────────────────────────────────────────────────────────────
+let allSources = [];
+
 async function loadSources() {
-  const container = document.getElementById("sources");
-  container.innerHTML = "";
-  let sources = [];
   try {
-    sources = await api("GET", "/api/admin/sources");
+    allSources = await api("GET", "/api/admin/sources");
   } catch (err) {
     setStatus(`Nie udało się wczytać źródeł: ${err.message}`, true);
     return;
   }
-  if (sources.length === 0) {
+  renderSources();
+}
+
+/** Render the source cards filtered by the search box (name/label + url). */
+function renderSources() {
+  const container = document.getElementById("sources");
+  const q = (document.getElementById("source-search")?.value || "")
+    .trim()
+    .toLowerCase();
+  const list = q
+    ? allSources.filter((s) =>
+        `${s.displayLabel} ${s.url}`.toLowerCase().includes(q),
+      )
+    : allSources;
+
+  container.innerHTML = "";
+  if (allSources.length === 0) {
     container.innerHTML =
       '<p class="admin-status">Brak źródeł. Dodaj grupę powyżej.</p>';
+    setStatus("0 źródeł");
     return;
   }
-  for (const s of sources) container.appendChild(sourceCard(s));
-  setStatus(`${sources.length} źródeł`);
+  if (list.length === 0) {
+    container.innerHTML =
+      '<p class="admin-status">Brak źródeł pasujących do wyszukiwania.</p>';
+  } else {
+    for (const s of list) container.appendChild(sourceCard(s));
+  }
+  setStatus(
+    q ? `${list.length} z ${allSources.length} źródeł` : `${allSources.length} źródeł`,
+  );
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -359,6 +387,8 @@ document.addEventListener("DOMContentLoaded", () => {
     localStorage.setItem(LS_DARK, darkMode ? "1" : "0");
     document.documentElement.classList.toggle("dark", darkMode);
   });
+
+  document.getElementById("source-search").addEventListener("input", renderSources);
 
   document.getElementById("add-form").addEventListener("submit", async (e) => {
     e.preventDefault();

@@ -284,6 +284,13 @@ html.dark .topbar-link {
 .topbar-link:hover {
   background: var(--bg);
 }
+/* Current page in the shared nav. */
+.topbar-link.active {
+  background: var(--group);
+  border-color: var(--group);
+  color: #fff;
+  font-weight: 600;
+}
 
 /* ── Tag filter (chips) ─────────────────────────────────────────────────── */
 .tag-list {
@@ -378,6 +385,13 @@ html.dark .topbar-link {
   font-size: 0.9rem;
 }
 
+/* Search box that filters the source/organizer cards. */
+.search-box {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: 0.85rem;
+}
+
 .source-card {
   background: var(--card);
   border: 1px solid var(--border);
@@ -391,11 +405,23 @@ html.dark .topbar-link {
   gap: 0.6rem;
   flex-wrap: wrap;
 }
-/* When a card has events, its whole header row toggles the event list. */
+/* When a card has events, clicking anywhere on it toggles the event list —
+   except over the interactive controls and the expanded list, which keep a
+   normal cursor. */
+.source-card.clickable {
+  cursor: pointer;
+  user-select: none;
+}
+.source-card.clickable .source-body,
+.source-card.clickable .events-box {
+  cursor: auto;
+  user-select: auto;
+}
 .source-head.clickable {
   cursor: pointer;
   user-select: none;
 }
+.source-card.clickable:hover .source-title,
 .source-head.clickable:hover .source-title {
   text-decoration: underline;
 }
