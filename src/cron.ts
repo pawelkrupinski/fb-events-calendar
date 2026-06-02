@@ -118,7 +118,7 @@ async function drainFetchQueue(): Promise<void> {
       currentFetch = { job, startedAt: Math.floor(Date.now() / 1000) };
       try {
         await guarded(`organizer-fetch:${job.label}`, () =>
-          scrapeSourcesOnce([job.source]),
+          scrapeSourcesOnce([job.source], job.label),
         );
       } finally {
         currentFetch = null;

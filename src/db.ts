@@ -110,6 +110,36 @@ export function migrate(): void {
       ON event_organizers (organizer_id);
     CREATE INDEX IF NOT EXISTS idx_event_organizers_fbid
       ON event_organizers (fbid);
+
+    -- One row per scrape run (cron tick, admin sync, or on-demand organizer
+    -- fetch). Powers the /stats page: when it ran, how it went, how much it
+    -- pulled. 'kind' is cron|sync|organizer-fetch; 'label' names the organizer
+    -- for fetches. 'status' is running|ok|error.
+    CREATE TABLE IF NOT EXISTS scrape_runs (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind        TEXT NOT NULL,
+      label       TEXT,
+      started_at  INTEGER NOT NULL,
+      finished_at INTEGER,
+      status      TEXT NOT NULL DEFAULT 'running',
+      events_new  INTEGER NOT NULL DEFAULT 0,
+      error       TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_scrape_runs_started
+      ON scrape_runs (started_at);
+
+    -- Which events a run fetched, snapshotted (title/start/url denormalized) so
+    -- the stats survive later purges/edits of the events themselves.
+    CREATE TABLE IF NOT EXISTS scrape_run_events (
+      run_id   INTEGER NOT NULL,
+      fbid     TEXT NOT NULL,
+      title    TEXT NOT NULL,
+      start_ts INTEGER NOT NULL,
+      url      TEXT,
+      PRIMARY KEY (run_id, fbid)
+    );
+    CREATE INDEX IF NOT EXISTS idx_scrape_run_events_run
+      ON scrape_run_events (run_id);
   `);
   // Add columns introduced after the table first shipped (CREATE IF NOT EXISTS
   // won't backfill them on an existing DB).
@@ -1003,6 +1033,153 @@ export function persistEventOrganizers(
     throw err;
   }
   return linked;
+}
+
+// ── Scrape run stats ─────────────────────────────────────────────────────────
+
+export type ScrapeRunKind = "cron" | "sync" | "organizer-fetch";
+export type ScrapeRunStatus = "running" | "ok" | "error";
+
+/** A scrape run with its fetched-event count, for the stats page. */
+export interface ScrapeRun {
+  id: number;
+  kind: ScrapeRunKind;
+  label: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+  status: ScrapeRunStatus;
+  /** Rows newly inserted into `events` by this run. */
+  eventsNew: number;
+  error: string | null;
+  /** How many events this run fetched (snapshot rows). */
+  eventsFetched: number;
+}
+
+/** A snapshot of one event a run fetched (survives later event purges/edits). */
+export interface RunEvent {
+  fbid: string;
+  title: string;
+  startTs: number;
+  url: string | null;
+}
+
+/** Open a new scrape-run record (status 'running'); returns its id. */
+export function startScrapeRun(
+  kind: ScrapeRunKind,
+  label: string | null,
+  startedAt: number,
+): number {
+  const info = getDb()
+    .prepare(
+      `INSERT INTO scrape_runs (kind, label, started_at, status)
+       VALUES (:kind, :label, :started_at, 'running')`,
+    )
+    .run({ kind, label, started_at: startedAt });
+  return Number(info.lastInsertRowid);
+}
+
+/** Close out a scrape-run record with its outcome. */
+export function finishScrapeRun(
+  id: number,
+  status: ScrapeRunStatus,
+  finishedAt: number,
+  eventsNew: number,
+  error: string | null,
+): void {
+  getDb()
+    .prepare(
+      `UPDATE scrape_runs
+       SET status = :status, finished_at = :finished_at,
+           events_new = :events_new, error = :error
+       WHERE id = :id`,
+    )
+    .run({ id, status, finished_at: finishedAt, events_new: eventsNew, error });
+}
+
+/** Snapshot the events a run fetched. INSERT OR IGNORE (idempotent per batch). */
+export function addRunEvents(runId: number, events: AppEvent[]): number {
+  if (events.length === 0) return 0;
+  const d = getDb();
+  const stmt = d.prepare(
+    `INSERT OR IGNORE INTO scrape_run_events (run_id, fbid, title, start_ts, url)
+     VALUES (:run_id, :fbid, :title, :start_ts, :url)`,
+  );
+  let added = 0;
+  d.exec("BEGIN");
+  try {
+    for (const e of events)
+      added += Number(
+        stmt.run({
+          run_id: runId,
+          fbid: e.fbid,
+          title: e.title,
+          start_ts: e.startTs,
+          url: e.url,
+        }).changes,
+      );
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+  return added;
+}
+
+/** Recent scrape runs, newest first, each with its fetched-event count. */
+export function recentScrapeRuns(limit = 50): ScrapeRun[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT r.id, r.kind, r.label, r.started_at, r.finished_at, r.status,
+              r.events_new, r.error,
+              (SELECT COUNT(*) FROM scrape_run_events e WHERE e.run_id = r.id)
+                AS events_fetched
+       FROM scrape_runs r
+       ORDER BY r.started_at DESC, r.id DESC
+       LIMIT :limit`,
+    )
+    .all({ limit }) as unknown as Array<{
+    id: number;
+    kind: ScrapeRunKind;
+    label: string | null;
+    started_at: number;
+    finished_at: number | null;
+    status: ScrapeRunStatus;
+    events_new: number;
+    error: string | null;
+    events_fetched: number;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    label: r.label,
+    startedAt: r.started_at,
+    finishedAt: r.finished_at,
+    status: r.status,
+    eventsNew: r.events_new,
+    error: r.error,
+    eventsFetched: r.events_fetched,
+  }));
+}
+
+/** The events one run fetched (snapshot), newest start first. */
+export function runEvents(runId: number): RunEvent[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT fbid, title, start_ts, url FROM scrape_run_events
+       WHERE run_id = :run_id ORDER BY start_ts DESC`,
+    )
+    .all({ run_id: runId }) as unknown as Array<{
+    fbid: string;
+    title: string;
+    start_ts: number;
+    url: string | null;
+  }>;
+  return rows.map((r) => ({
+    fbid: r.fbid,
+    title: r.title,
+    startTs: r.start_ts,
+    url: r.url,
+  }));
 }
 
 /** Close the connection (used by tests/CLI to flush cleanly). */

@@ -185,8 +185,9 @@ function sourceCard(src) {
 
   // Head: type badge, label, url, count.
   const head = document.createElement("div");
-  head.className = "source-head";
+  head.className = "source-head" + (src.count > 0 ? " clickable" : "");
   head.innerHTML =
+    (src.count > 0 ? `<span class="expand-caret">▸</span>` : "") +
     `<span class="source-type ${src.type}">${src.type === "group" ? "Grupa" : "Org."}</span>` +
     `<span class="source-title">${escapeHtml(src.displayLabel)}</span>` +
     `<span class="source-count">${src.count} wydarzeń</span>`;
@@ -250,25 +251,23 @@ function sourceCard(src) {
   activeCb.checked = src.active;
   activeLabel.append(activeCb, document.createTextNode("aktywna"));
 
-  const eventsBtn = document.createElement("button");
-  eventsBtn.className = "btn";
-  eventsBtn.textContent = `▸ Wydarzenia (${src.count})`;
-  eventsBtn.disabled = src.count === 0;
-
   const delBtn = document.createElement("button");
   delBtn.className = "btn btn-danger";
   delBtn.textContent = "Usuń";
 
-  buttons.append(activeLabel, eventsBtn, delBtn, rowStatus);
+  buttons.append(activeLabel, delBtn, rowStatus);
 
-  // Collapsible per-event list, lazy-loaded on first expand.
+  // Collapsible per-event list, lazy-loaded on first expand. The whole header
+  // row is the toggle.
   const eventsBox = document.createElement("div");
   eventsBox.className = "events-box hidden";
+  const caret = head.querySelector(".expand-caret");
   let loaded = false;
-  eventsBtn.addEventListener("click", async () => {
+  async function toggleEvents() {
+    if (src.count === 0) return;
     const willOpen = eventsBox.classList.contains("hidden");
     eventsBox.classList.toggle("hidden");
-    eventsBtn.textContent = `${willOpen ? "▾" : "▸"} Wydarzenia (${src.count})`;
+    if (caret) caret.textContent = willOpen ? "▾" : "▸";
     if (willOpen && !loaded) {
       loaded = true;
       eventsBox.innerHTML = '<p class="row-status">Wczytuję…</p>';
@@ -284,6 +283,10 @@ function sourceCard(src) {
         loaded = false;
       }
     }
+  }
+  head.addEventListener("click", (e) => {
+    if (e.target.closest("a")) return; // don't toggle when following a link
+    toggleEvents();
   });
 
   body.append(tagBox, buttons);

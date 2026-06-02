@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="pl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Statystyki pobierań — Wydarzenia FB</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>Statystyki pobierań</h1>
+      <div class="topbar-right">
+        <a class="topbar-link" href="/">← Kalendarz</a>
+        <a class="topbar-link" href="/organizers.html">👤 Organizatorzy</a>
+        <a class="topbar-link" href="/admin.html">⚙ Grupy i tagi</a>
+        <label class="cal-check">
+          <input type="checkbox" id="dark-mode" />
+          Tryb ciemny
+        </label>
+      </div>
+    </header>
+
+    <main>
+      <p class="admin-status">
+        Historia pobierań: cykliczne (co 6 godzin), synchronizacje i pobrania
+        organizatorów uruchamiane ręcznie. Kliknij wiersz, aby zobaczyć pobrane
+        wydarzenia.
+      </p>
+      <div class="admin-actions">
+        <span id="status" class="admin-status"></span>
+      </div>
+
+      <div id="runs"></div>
+    </main>
+
+    <script src="/stats.js"></script>
+  </body>
+</html>

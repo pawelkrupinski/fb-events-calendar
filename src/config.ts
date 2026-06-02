@@ -25,7 +25,7 @@ const envSchema = z.object({
   DB_PATH: z.string().default("./data/events.db"),
   PORT: z.coerce.number().int().positive().default(9000),
   HOST: z.string().default("127.0.0.1"),
-  CRON_SCHEDULE: z.string().default("0 7,13,19 * * *"),
+  CRON_SCHEDULE: z.string().default("0 */6 * * *"),
   CRON_ENABLED: z
     .string()
     .default("true")

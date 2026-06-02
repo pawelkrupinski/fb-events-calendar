@@ -22,6 +22,7 @@ import {
   getFetchQueue,
   recentlyFetchedEvents,
 } from "./organizers-api.js";
+import { getRecentRuns, getRunEvents } from "./stats-api.js";
 import { triggerSync, isScraping } from "../cron.js";
 
 interface EventsQuery {
@@ -144,5 +145,16 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // Events upserted in the last hour, for the "recently fetched" panel.
   app.get("/api/admin/organizers/recent-events", async () =>
     recentlyFetchedEvents(now()),
+  );
+
+  // ── Stats ──────────────────────────────────────────────────────────────────
+
+  // Recent scrape runs (cron / sync / organizer fetch), newest first.
+  app.get("/api/stats/runs", async () => getRecentRuns());
+
+  // The events a given run fetched (query: { id }).
+  app.get<{ Querystring: { id?: string } }>(
+    "/api/stats/run-events",
+    async (req, reply) => guard(reply, () => getRunEvents(req.query)),
   );
 }

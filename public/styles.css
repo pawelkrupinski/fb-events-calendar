@@ -391,6 +391,50 @@ html.dark .topbar-link {
   gap: 0.6rem;
   flex-wrap: wrap;
 }
+/* When a card has events, its whole header row toggles the event list. */
+.source-head.clickable {
+  cursor: pointer;
+  user-select: none;
+}
+.source-head.clickable:hover .source-title {
+  text-decoration: underline;
+}
+.expand-caret {
+  color: var(--muted);
+  font-size: 0.8rem;
+  width: 0.9em;
+  display: inline-block;
+}
+
+/* Stats page: run-kind pill + run status colours. */
+.run-kind {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  color: #fff;
+  background: #6b7280;
+}
+.run-kind.cron {
+  background: var(--group);
+}
+.run-kind.organizer-fetch {
+  background: var(--organizer);
+}
+.run-status {
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+.run-status.ok {
+  color: #2e7d32;
+}
+.run-status.error {
+  color: #c0392b;
+}
+.run-status.running {
+  color: #b8860b;
+}
 .source-type {
   font-size: 0.72rem;
   text-transform: uppercase;

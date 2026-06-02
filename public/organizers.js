@@ -179,17 +179,19 @@ function organizerCard(org) {
 
   // Head: "organizer" badge, name (linked to FB profile when known), count.
   const head = document.createElement("div");
-  head.className = "source-head";
+  head.className = "source-head" + (org.count > 0 ? " clickable" : "");
   const nameHtml = org.url
     ? `<a href="${escapeHtml(org.url)}" target="_blank" rel="noopener">${escapeHtml(org.name)}</a>`
     : escapeHtml(org.name);
   head.innerHTML =
+    (org.count > 0 ? `<span class="expand-caret">▸</span>` : "") +
     `<span class="source-type organizer">Org.</span>` +
     `<span class="source-title">${nameHtml}</span>` +
-    `<span class="source-count">${org.count} wydarzeń</span>` +
-    (org.isSource
-      ? `<span class="source-count">obserwowany ✓</span>`
-      : "");
+    `<span class="source-count">${org.count} wydarzeń</span>`;
+  // Observed badge — toggled live by renderObserve() below.
+  const observedBadge = document.createElement("span");
+  observedBadge.className = "source-count";
+  head.append(observedBadge);
   const urlEl = document.createElement("div");
   urlEl.className = "source-url";
   urlEl.textContent = org.url || "(brak linku do profilu)";
@@ -243,11 +245,6 @@ function organizerCard(org) {
   const buttons = document.createElement("div");
   buttons.className = "source-buttons";
 
-  const eventsBtn = document.createElement("button");
-  eventsBtn.className = "btn";
-  eventsBtn.textContent = `▸ Wydarzenia (${org.count})`;
-  eventsBtn.disabled = org.count === 0;
-
   const fetchBtn = document.createElement("button");
   fetchBtn.className = "btn";
   fetchBtn.textContent = "Pobierz wydarzenia";
@@ -256,20 +253,31 @@ function organizerCard(org) {
 
   const addBtn = document.createElement("button");
   addBtn.className = "btn";
-  addBtn.textContent = org.isSource ? "Już obserwowany" : "Dodaj do obserwowanych";
-  addBtn.disabled = org.isSource || !org.url;
-  if (!org.url && !org.isSource) addBtn.title = "Brak linku do profilu";
+  addBtn.disabled = !org.url;
+  if (!org.url) addBtn.title = "Brak linku do profilu";
 
-  buttons.append(eventsBtn, fetchBtn, addBtn, rowStatus);
+  // Reflect the observe state on both the head badge and the toggle button.
+  function renderObserve() {
+    observedBadge.textContent = org.isSource ? "obserwowany ✓" : "";
+    addBtn.textContent = org.isSource
+      ? "Przestań obserwować"
+      : "Dodaj do obserwowanych";
+  }
+  renderObserve();
 
-  // Collapsible per-event list, lazy-loaded on first expand.
+  buttons.append(fetchBtn, addBtn, rowStatus);
+
+  // Collapsible per-event list, lazy-loaded on first expand. The whole header
+  // row is the toggle (clicking the profile link inside it still works).
   const eventsBox = document.createElement("div");
   eventsBox.className = "events-box hidden";
+  const caret = head.querySelector(".expand-caret");
   let loaded = false;
-  eventsBtn.addEventListener("click", async () => {
+  async function toggleEvents() {
+    if (org.count === 0) return;
     const willOpen = eventsBox.classList.contains("hidden");
     eventsBox.classList.toggle("hidden");
-    eventsBtn.textContent = `${willOpen ? "▾" : "▸"} Wydarzenia (${org.count})`;
+    if (caret) caret.textContent = willOpen ? "▾" : "▸";
     if (willOpen && !loaded) {
       loaded = true;
       eventsBox.innerHTML = '<p class="row-status">Wczytuję…</p>';
@@ -285,6 +293,10 @@ function organizerCard(org) {
         loaded = false;
       }
     }
+  }
+  head.addEventListener("click", (e) => {
+    if (e.target.closest("a")) return; // don't toggle when following a link
+    toggleEvents();
   });
 
   body.append(tagBox, buttons);
@@ -312,23 +324,35 @@ function organizerCard(org) {
     }
   });
 
-  // Add the organizer to the watchlist as an "organizer" source.
+  // Toggle watchlist membership. Adding watches the organizer (active source);
+  // "Przestań obserwować" un-watches it by marking that source inactive — its
+  // already-scraped events stay, the scraper just won't revisit it.
   addBtn.addEventListener("click", async () => {
     addBtn.disabled = true;
     try {
-      const r = await api("POST", "/api/admin/organizers/add-source", {
-        id: org.id,
-      });
-      org.isSource = true;
-      addBtn.textContent = "Już obserwowany";
-      note(
-        r.alreadySource
-          ? "już był na liście obserwowanych ✓"
-          : "dodano do obserwowanych ✓ (pobierze się przy następnej synchronizacji)",
-      );
+      if (org.isSource) {
+        await api("POST", "/api/admin/sources", {
+          url: org.url,
+          active: false,
+        });
+        org.isSource = false;
+        note("przestano obserwować ✓");
+      } else {
+        const r = await api("POST", "/api/admin/organizers/add-source", {
+          id: org.id,
+        });
+        org.isSource = true;
+        note(
+          r.alreadySource
+            ? "już był na liście obserwowanych ✓"
+            : "dodano do obserwowanych ✓ (pobierze się przy następnej synchronizacji)",
+        );
+      }
+      renderObserve();
     } catch (err) {
       note(err.message, true);
-      addBtn.disabled = false;
+    } finally {
+      addBtn.disabled = !org.url;
     }
   });
 

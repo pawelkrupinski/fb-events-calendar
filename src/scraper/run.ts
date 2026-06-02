@@ -19,6 +19,10 @@ import {
   applyAllOrganizerTags,
   sourcesByStaleness,
   markSourceScraped,
+  startScrapeRun,
+  finishScrapeRun,
+  addRunEvents,
+  type ScrapeRunKind,
 } from "../db.js";
 import type { AppEvent, Source } from "../models.js";
 import { openSession, scrapeSource, sourcePause, isLoggedIn } from "./facebook.js";
@@ -134,7 +138,10 @@ class BatchSink<T> {
  * no new ones start — rather than keep hammering Facebook; the next cron run
  * picks up where this one left off.
  */
-async function scrapeAndStore(sources: Source[]): Promise<number> {
+async function scrapeAndStore(
+  sources: Source[],
+  runId?: number,
+): Promise<number> {
   const nowTs = Math.floor(Date.now() / 1000);
   // Visit stalest sources first so coverage stays fair when a run is cut short
   // by throttling — the groups skipped last time are the ones scraped next.
@@ -147,9 +154,11 @@ async function scrapeAndStore(sources: Source[]): Promise<number> {
   let throttledCount = 0;
   let aborted = false;
   let next = 0; // index of the next source to claim (shared across workers)
-  const eventSink = new BatchSink<AppEvent>("events", (batch) =>
-    upsertEvents(batch),
-  );
+  const eventSink = new BatchSink<AppEvent>("events", (batch) => {
+    // Snapshot what this run fetched for the stats page, then persist.
+    if (runId !== undefined) addRunEvents(runId, batch);
+    return upsertEvents(batch);
+  });
   const pastSink = new BatchSink<string>("past", (batch) =>
     recordPastEvents(batch, nowTs),
   );
@@ -232,6 +241,28 @@ async function scrapeAndStore(sources: Source[]): Promise<number> {
   return total;
 }
 
+const nowSec = (): number => Math.floor(Date.now() / 1000);
+
+/**
+ * Run a scrape under a recorded {@link startScrapeRun} so the stats page can
+ * show when it ran and what it pulled. Marks the run ok/error on the way out.
+ */
+async function recordedScrape(
+  kind: ScrapeRunKind,
+  label: string | null,
+  sources: Source[],
+): Promise<number> {
+  const runId = startScrapeRun(kind, label, nowSec());
+  try {
+    const n = await scrapeAndStore(sources, runId);
+    finishScrapeRun(runId, "ok", nowSec(), n, null);
+    return n;
+  } catch (err) {
+    finishScrapeRun(runId, "error", nowSec(), 0, (err as Error)?.message ?? String(err));
+    throw err;
+  }
+}
+
 /**
  * Full scrape of every watchlist source (used by cron and `npm run scrape`).
  * Also purges events from sources no longer in the watchlist so a full run
@@ -255,7 +286,7 @@ export async function runScrape(): Promise<number> {
   if (purged > 0) console.log(`✓ Purged ${purged} event(s) from dropped sources.`);
 
   console.log(`Scraping ${sources.length} source(s)…`);
-  const n = await scrapeAndStore(sources);
+  const n = await recordedScrape("cron", null, sources);
   console.log(`✓ Upserted ${n} event(s). Total in DB: ${countEvents()}.`);
   return n;
 }
@@ -292,7 +323,7 @@ export async function syncWatchlist(): Promise<{
   }
 
   console.log(`Scraping ${toScrape.length} new source(s)…`);
-  const upserted = await scrapeAndStore(toScrape);
+  const upserted = await recordedScrape("sync", null, toScrape);
   console.log(
     `✓ Upserted ${upserted} event(s) from ${toScrape.length} new source(s). ` +
       `Total in DB: ${countEvents()}.`,
@@ -306,11 +337,14 @@ export async function syncWatchlist(): Promise<{
  * "fetch all their events" button. Reuses the shared streaming pipeline, so the
  * passed source's tags are still materialized onto the events it yields.
  */
-export async function scrapeSourcesOnce(sources: Source[]): Promise<number> {
+export async function scrapeSourcesOnce(
+  sources: Source[],
+  label?: string,
+): Promise<number> {
   migrate();
   if (sources.length === 0) return 0;
   console.log(`On-demand scrape of ${sources.length} source(s)…`);
-  const n = await scrapeAndStore(sources);
+  const n = await recordedScrape("organizer-fetch", label ?? null, sources);
   console.log(`✓ Upserted ${n} event(s). Total in DB: ${countEvents()}.`);
   return n;
 }
