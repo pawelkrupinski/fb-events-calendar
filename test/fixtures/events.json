@@ -1,0 +1,10 @@
+[
+  { "fbid": "a1", "title": "A one",   "source": "https://www.facebook.com/groups/aaa/", "city": "Poznań",   "startTs": 1900000000 },
+  { "fbid": "a2", "title": "A two",   "source": "https://www.facebook.com/groups/aaa/", "city": "Poznań",   "startTs": 1900003600 },
+  { "fbid": "a3", "title": "A three", "source": "https://www.facebook.com/groups/aaa/", "city": "Poznan",   "startTs": 1900007200 },
+  { "fbid": "a4", "title": "A four",  "source": "https://www.facebook.com/groups/aaa/", "city": "Warszawa", "startTs": 1900010800 },
+  { "fbid": "b1", "title": "B one",   "source": "https://www.facebook.com/groups/bbb/", "city": null,       "startTs": 1900000000 },
+  { "fbid": "b2", "title": "B two",   "source": "https://www.facebook.com/groups/bbb/", "city": "Poznań",   "startTs": 1900003600 },
+  { "fbid": "c1", "title": "C one",   "source": "https://www.facebook.com/ccc/",        "city": "Kraków",   "startTs": 1900000000 },
+  { "fbid": "c2", "title": "C two",   "source": "https://www.facebook.com/ccc/",        "city": null,       "startTs": 1900003600 }
+]
