@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="pl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Organizatorzy — Wydarzenia FB</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>Organizatorzy</h1>
+      <div class="topbar-right">
+        <a class="topbar-link" href="/">← Kalendarz</a>
+        <a class="topbar-link" href="/admin.html">⚙ Grupy i tagi</a>
+        <label class="cal-check">
+          <input type="checkbox" id="dark-mode" />
+          Tryb ciemny
+        </label>
+      </div>
+    </header>
+
+    <main>
+      <p class="admin-status">
+        Organizatorzy (gospodarze) zapisanych wydarzeń, posortowani wg liczby
+        wydarzeń. Dodaj ich do obserwowanych, aby pobierać ich wydarzenia, albo
+        nadaj im tagi i zastosuj do ich wydarzeń.
+      </p>
+      <div class="admin-actions">
+        <span id="status" class="admin-status"></span>
+      </div>
+
+      <div id="organizers"></div>
+    </main>
+
+    <script src="/organizers.js"></script>
+  </body>
+</html>

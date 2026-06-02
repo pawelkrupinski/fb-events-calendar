@@ -46,6 +46,7 @@ function ev(overrides: Partial<AppEvent>): AppEvent {
     endTs: NOW + 3600,
     timezone: "UTC",
     location: null,
+    city: null,
     description: null,
     url: null,
     coverUrl: null,
@@ -62,7 +63,9 @@ beforeAll(() => {
   migrate();
   upsertEvents([
     ev({ fbid: "e1" }),
-    ev({ fbid: "e2" }),
+    // Distinct start so the duplicate-occurrence guard treats it as its own
+    // event, not a twin of e1 (same title/source).
+    ev({ fbid: "e2", startTs: NOW + 3600, endTs: NOW + 7200 }),
     ev({ fbid: "e3", source: "https://www.facebook.com/groups/other/" }),
   ]);
 });

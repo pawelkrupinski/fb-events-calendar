@@ -14,6 +14,7 @@
     "migrate": "tsx src/scraper/migrate.ts",
     "scrape": "tsx src/scraper/run.ts",
     "sync": "tsx src/scraper/run.ts --sync",
+    "backfill:organizers": "tsx src/scraper/backfill-organizers.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "tsc -p tsconfig.json --noEmit"

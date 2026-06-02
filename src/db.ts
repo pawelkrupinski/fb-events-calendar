@@ -2,9 +2,11 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { config, loadWatchlist } from "./config.js";
+import { cityKey, extractCity } from "./city.js";
 import {
   type AppEvent,
   type EventRow,
+  type Organizer,
   type Source,
   type SourceRow,
   fromRow,
@@ -34,6 +36,7 @@ export function migrate(): void {
       end_ts      INTEGER,
       timezone    TEXT,
       location    TEXT,
+      city        TEXT,
       description TEXT,
       url         TEXT,
       cover_url   TEXT,
@@ -43,6 +46,12 @@ export function migrate(): void {
       scraped_at  INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_events_start ON events (start_ts);
+    -- Drives the duplicate-occurrence guard: Facebook exposes recurring-event
+    -- occurrences under several fbids sharing one (title, start, source). We
+    -- keep a single canonical row per occurrence; this index makes the
+    -- per-upsert twin lookup cheap.
+    CREATE INDEX IF NOT EXISTS idx_events_occurrence
+      ON events (title, start_ts, source);
 
     -- Events we fetched and found already over. We don't store them as real
     -- events (they'd never show on the calendar), but we remember their ids so
@@ -79,6 +88,28 @@ export function migrate(): void {
       PRIMARY KEY (fbid, tag)
     );
     CREATE INDEX IF NOT EXISTS idx_event_tags_tag ON event_tags (tag);
+
+    -- Event hosts/organizers parsed off the event page (FB 'event_creator' and
+    -- co-hosts), keyed by FB profile id. 'tags' is a JSON array of the
+    -- organizer's default tags, applied to its events on apply / on scrape.
+    CREATE TABLE IF NOT EXISTS organizers (
+      id         TEXT PRIMARY KEY,
+      name       TEXT NOT NULL,
+      url        TEXT,
+      tags       TEXT NOT NULL DEFAULT '[]',
+      created_at INTEGER NOT NULL DEFAULT 0
+    );
+
+    -- Which organizer(s) host which event (many-to-many).
+    CREATE TABLE IF NOT EXISTS event_organizers (
+      fbid         TEXT NOT NULL,
+      organizer_id TEXT NOT NULL,
+      PRIMARY KEY (fbid, organizer_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_event_organizers_org
+      ON event_organizers (organizer_id);
+    CREATE INDEX IF NOT EXISTS idx_event_organizers_fbid
+      ON event_organizers (fbid);
   `);
   // Add columns introduced after the table first shipped (CREATE IF NOT EXISTS
   // won't backfill them on an existing DB).
@@ -88,7 +119,42 @@ export function migrate(): void {
     "last_scraped_at",
     "last_scraped_at INTEGER NOT NULL DEFAULT 0",
   );
+  addColumnIfMissing(d, "events", "city", "city TEXT");
+  backfillCities();
+  dedupeStoredEvents();
   seedSources();
+}
+
+/**
+ * Populate `city` for rows that don't have one yet by re-deriving it from their
+ * stored `location`. Runs on migrate so the column the scraper now fills also
+ * gets backfilled for events scraped before the column existed. Idempotent —
+ * only touches rows where city IS NULL.
+ */
+function backfillCities(): void {
+  const d = getDb();
+  const rows = d
+    .prepare(
+      `SELECT fbid, location FROM events WHERE city IS NULL AND location IS NOT NULL`,
+    )
+    .all() as unknown as Array<{ fbid: string; location: string | null }>;
+  if (rows.length === 0) return;
+  const stmt = d.prepare(`UPDATE events SET city = :city WHERE fbid = :fbid`);
+  let updated = 0;
+  d.exec("BEGIN");
+  try {
+    for (const r of rows) {
+      const city = extractCity(r.location);
+      if (city == null) continue;
+      stmt.run({ city, fbid: r.fbid });
+      updated++;
+    }
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+  if (updated > 0) console.log(`✓ Backfilled city for ${updated} event(s).`);
 }
 
 /** Add `column` to `table` via ALTER if it isn't already present. Idempotent. */
@@ -152,18 +218,81 @@ function seedSources(): void {
 }
 
 /**
+ * Fold the duplicate occurrence `drop` into the canonical `keep`: move its tags
+ * and organizer links over (union) and delete the duplicate event row. Used by
+ * both the upsert guard and the one-time {@link dedupeStoredEvents} cleanup.
+ * Caller is responsible for the surrounding transaction.
+ */
+function mergeTwinInto(d: DatabaseSync, keep: string, drop: string): void {
+  d.prepare(
+    `INSERT OR IGNORE INTO event_tags (fbid, tag)
+     SELECT :keep, tag FROM event_tags WHERE fbid = :drop`,
+  ).run({ keep, drop });
+  d.prepare(`DELETE FROM event_tags WHERE fbid = :drop`).run({ drop });
+  d.prepare(
+    `INSERT OR IGNORE INTO event_organizers (fbid, organizer_id)
+     SELECT :keep, organizer_id FROM event_organizers WHERE fbid = :drop`,
+  ).run({ keep, drop });
+  d.prepare(`DELETE FROM event_organizers WHERE fbid = :drop`).run({ drop });
+  d.prepare(`DELETE FROM events WHERE fbid = :drop`).run({ drop });
+}
+
+/**
+ * Collapse already-stored duplicate occurrences. Facebook exposes each
+ * occurrence of a recurring event under several distinct fbids that share one
+ * (title, start, source); dedup-by-PK can't catch them, so the archive can hold
+ * twins. Keep one canonical row per occurrence (lowest fbid, matching the
+ * calendar's display dedup) and fold the rest into it. Idempotent — a no-op
+ * once there are no duplicates. Returns the number of rows removed.
+ */
+export function dedupeStoredEvents(): number {
+  const d = getDb();
+  const groups = d
+    .prepare(
+      `SELECT group_concat(fbid) AS fbids FROM events
+       GROUP BY title, start_ts, source HAVING COUNT(*) > 1`,
+    )
+    .all() as unknown as Array<{ fbids: string }>;
+  if (groups.length === 0) return 0;
+  let removed = 0;
+  d.exec("BEGIN");
+  try {
+    for (const { fbids } of groups) {
+      const ids = fbids.split(",").sort(); // lexicographic — keep the smallest
+      const [keep, ...drops] = ids;
+      for (const drop of drops) {
+        mergeTwinInto(d, keep, drop);
+        removed++;
+      }
+    }
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+  if (removed > 0) console.log(`✓ Removed ${removed} duplicate occurrence(s).`);
+  return removed;
+}
+
+/**
  * Upsert events by fbid. Re-scrapes refresh existing rows in place, so the
  * archive grows monotonically (past events are kept).
+ *
+ * Guards against Facebook's recurring-event duplicates: occurrences arrive
+ * under several fbids sharing one (title, start, source). We keep a single
+ * canonical row per occurrence (lowest fbid) — a later twin is dropped, and an
+ * incoming canonical absorbs any higher-fbid twin already stored. Returns the
+ * number of rows actually written (skipped duplicates don't count).
  */
 export function upsertEvents(events: AppEvent[]): number {
   if (events.length === 0) return 0;
   const d = getDb();
   const stmt = d.prepare(`
     INSERT INTO events (
-      fbid, title, start_ts, end_ts, timezone, location, description,
+      fbid, title, start_ts, end_ts, timezone, location, city, description,
       url, cover_url, source, source_type, attendees, scraped_at
     ) VALUES (
-      :fbid, :title, :start_ts, :end_ts, :timezone, :location, :description,
+      :fbid, :title, :start_ts, :end_ts, :timezone, :location, :city, :description,
       :url, :cover_url, :source, :source_type, :attendees, :scraped_at
     )
     ON CONFLICT(fbid) DO UPDATE SET
@@ -172,6 +301,7 @@ export function upsertEvents(events: AppEvent[]): number {
       end_ts=excluded.end_ts,
       timezone=excluded.timezone,
       location=excluded.location,
+      city=excluded.city,
       description=excluded.description,
       url=excluded.url,
       cover_url=excluded.cover_url,
@@ -180,15 +310,59 @@ export function upsertEvents(events: AppEvent[]): number {
       attendees=excluded.attendees,
       scraped_at=excluded.scraped_at
   `);
+  const orgStmt = d.prepare(
+    `INSERT INTO organizers (id, name, url, created_at)
+     VALUES (:id, :name, :url, :created_at)
+     ON CONFLICT(id) DO UPDATE SET
+       name=excluded.name,
+       url=COALESCE(excluded.url, organizers.url)`,
+  );
+  const linkStmt = d.prepare(
+    `INSERT OR IGNORE INTO event_organizers (fbid, organizer_id)
+     VALUES (:fbid, :organizer_id)`,
+  );
+  // Other fbids already stored for this event's (title, start, source) — the
+  // signature of Facebook's recurring-event duplicate ids.
+  const twinStmt = d.prepare(
+    `SELECT fbid FROM events
+     WHERE title = :title AND start_ts = :start_ts AND source = :source
+       AND fbid != :fbid`,
+  );
   d.exec("BEGIN");
+  let stored = 0;
   try {
-    for (const e of events) stmt.run(rowParams(toRow(e)));
+    for (const e of events) {
+      const twins = (
+        twinStmt.all({
+          title: e.title,
+          start_ts: e.startTs,
+          source: e.source,
+          fbid: e.fbid,
+        }) as unknown as Array<{ fbid: string }>
+      ).map((r) => r.fbid);
+      // A lower (canonical) fbid already owns this occurrence — drop the twin.
+      if (twins.some((f) => f < e.fbid)) continue;
+      stmt.run(rowParams(toRow(e)));
+      stored++;
+      // This event is canonical: absorb any higher-fbid twins already stored.
+      for (const f of twins) if (f > e.fbid) mergeTwinInto(d, e.fbid, f);
+      // `organizers` is absent on events built by older callers/tests — guard.
+      for (const o of e.organizers ?? []) {
+        orgStmt.run({
+          id: o.id,
+          name: o.name,
+          url: o.url,
+          created_at: e.scrapedAt,
+        });
+        linkStmt.run({ fbid: e.fbid, organizer_id: o.id });
+      }
+    }
     d.exec("COMMIT");
   } catch (err) {
     d.exec("ROLLBACK");
     throw err;
   }
-  return events.length;
+  return stored;
 }
 
 /** node:sqlite named params must be a plain record of SQL-storable values. */
@@ -327,6 +501,10 @@ export function purgeSourcesNotIn(keep: string[]): number {
       `DELETE FROM event_tags WHERE fbid IN
          (SELECT fbid FROM events WHERE source IN (${placeholders}))`,
     ).run(params);
+    d.prepare(
+      `DELETE FROM event_organizers WHERE fbid IN
+         (SELECT fbid FROM events WHERE source IN (${placeholders}))`,
+    ).run(params);
     const info = d
       .prepare(`DELETE FROM events WHERE source IN (${placeholders})`)
       .run(params);
@@ -440,6 +618,10 @@ export function deleteSource(url: string, withEvents = false): boolean {
         `DELETE FROM event_tags WHERE fbid IN
            (SELECT fbid FROM events WHERE source = :url)`,
       ).run({ url });
+      d.prepare(
+        `DELETE FROM event_organizers WHERE fbid IN
+           (SELECT fbid FROM events WHERE source = :url)`,
+      ).run({ url });
       d.prepare(`DELETE FROM events WHERE source = :url`).run({ url });
     }
     const info = d.prepare(`DELETE FROM sources WHERE url = :url`).run({ url });
@@ -512,6 +694,43 @@ export function removeTagFromSource(source: string, tag: string): number {
   return Number(info.changes);
 }
 
+/**
+ * Cities currently in use, each with its event count, most events first.
+ * Spelling variants are merged by {@link cityKey} (so "Poznań"/"Poznan" count
+ * as one) and the most common spelling wins as the display label. The `key` is
+ * the stable filter token shared with the calendar's per-event matching.
+ */
+export function cityCounts(): Array<{ city: string; key: string; count: number }> {
+  const d = getDb();
+  const rows = d
+    .prepare(
+      `SELECT city, COUNT(*) AS count FROM events
+       WHERE city IS NOT NULL AND city != ''
+       GROUP BY city`,
+    )
+    .all() as unknown as Array<{ city: string; count: number }>;
+  // Merge spelling variants under one folded key, keeping the most-used spelling.
+  const merged = new Map<
+    string,
+    { key: string; count: number; labels: Map<string, number> }
+  >();
+  for (const { city, count } of rows) {
+    const key = cityKey(city);
+    const entry = merged.get(key) ?? { key, count: 0, labels: new Map() };
+    entry.count += count;
+    entry.labels.set(city, (entry.labels.get(city) ?? 0) + count);
+    merged.set(key, entry);
+  }
+  return [...merged.values()]
+    .map((e) => {
+      const city = [...e.labels.entries()].sort(
+        (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+      )[0][0];
+      return { city, key: e.key, count: e.count };
+    })
+    .sort((a, b) => b.count - a.count || a.city.localeCompare(b.city));
+}
+
 /** Distinct tags currently in use, each with its event count, most-used first. */
 export function tagCounts(): Array<{ tag: string; count: number }> {
   const d = getDb();
@@ -532,6 +751,26 @@ export function eventsForSource(source: string): AppEvent[] {
   const rows = d
     .prepare(`SELECT * FROM events WHERE source = :source ORDER BY start_ts DESC`)
     .all({ source }) as unknown as EventRow[];
+  const events = rows.map(fromRow);
+  attachTags(events);
+  return events;
+}
+
+/**
+ * All events hosted by one organizer, newest first, with their tags attached.
+ * Mirrors {@link eventsForSource} but joins via event_organizers — used to
+ * unfold an organizer's events for per-event tagging on the organizers page.
+ */
+export function eventsForOrganizer(id: string): AppEvent[] {
+  const d = getDb();
+  const rows = d
+    .prepare(
+      `SELECT e.* FROM events e
+       JOIN event_organizers eo ON eo.fbid = e.fbid
+       WHERE eo.organizer_id = :id
+       ORDER BY e.start_ts DESC`,
+    )
+    .all({ id }) as unknown as EventRow[];
   const events = rows.map(fromRow);
   attachTags(events);
   return events;
@@ -567,6 +806,186 @@ export function eventCountsBySource(): Map<string, number> {
     .prepare(`SELECT source, COUNT(*) AS count FROM events GROUP BY source`)
     .all() as unknown as Array<{ source: string; count: number }>;
   return new Map(rows.map((r) => [r.source, r.count]));
+}
+
+// ── Organizers ───────────────────────────────────────────────────────────────
+
+/** An organizer plus its current event count + default tags. */
+export interface OrganizerCount {
+  id: string;
+  name: string;
+  url: string | null;
+  tags: string[];
+  /** Events currently stored that this organizer hosts. */
+  count: number;
+}
+
+/** Parse a JSON-array tags column into a clean string[] (malformed → []). */
+function parseTagsJson(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((t) => typeof t === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Organizers that host at least one currently-stored event, most events first.
+ * (The JOIN drops organizers whose events were all purged, so the list mirrors
+ * what's actually on the calendar.) `count` is the number of those events.
+ */
+export function listOrganizers(): OrganizerCount[] {
+  const d = getDb();
+  const rows = d
+    .prepare(
+      `SELECT o.id AS id, o.name AS name, o.url AS url, o.tags AS tags,
+              COUNT(e.fbid) AS count
+       FROM organizers o
+       JOIN event_organizers eo ON eo.organizer_id = o.id
+       JOIN events e ON e.fbid = eo.fbid
+       GROUP BY o.id
+       ORDER BY count DESC, o.name ASC`,
+    )
+    .all() as unknown as Array<{
+    id: string;
+    name: string;
+    url: string | null;
+    tags: string;
+    count: number;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    url: r.url,
+    tags: parseTagsJson(r.tags),
+    count: r.count,
+  }));
+}
+
+/** One organizer with its default tags, or null. */
+export function getOrganizer(
+  id: string,
+): { id: string; name: string; url: string | null; tags: string[] } | null {
+  const d = getDb();
+  const row = d
+    .prepare(`SELECT id, name, url, tags FROM organizers WHERE id = :id`)
+    .get({ id }) as unknown as
+    | { id: string; name: string; url: string | null; tags: string }
+    | undefined;
+  return row
+    ? { id: row.id, name: row.name, url: row.url, tags: parseTagsJson(row.tags) }
+    : null;
+}
+
+/** Replace an organizer's default tags. Returns the cleaned set (or null if unknown). */
+export function setOrganizerTags(id: string, tags: string[]): string[] | null {
+  const clean = [...new Set(tags.map((t) => t.trim()).filter(Boolean))];
+  const info = getDb()
+    .prepare(`UPDATE organizers SET tags = :tags WHERE id = :id`)
+    .run({ tags: JSON.stringify(clean), id });
+  return Number(info.changes) > 0 ? clean : null;
+}
+
+/**
+ * Add `tags` to every event this organizer hosts (union — existing event tags
+ * are kept). Mirrors {@link applyTagsToSource} but joins via event_organizers.
+ * Returns the number of (event, tag) rows newly inserted.
+ */
+export function applyTagsToOrganizer(id: string, tags: string[]): number {
+  const clean = [...new Set(tags.map((t) => t.trim()).filter(Boolean))];
+  if (clean.length === 0) return 0;
+  const d = getDb();
+  const stmt = d.prepare(
+    `INSERT OR IGNORE INTO event_tags (fbid, tag)
+     SELECT fbid, :tag FROM event_organizers WHERE organizer_id = :id`,
+  );
+  let inserted = 0;
+  d.exec("BEGIN");
+  try {
+    for (const tag of clean) inserted += Number(stmt.run({ id, tag }).changes);
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+  return inserted;
+}
+
+/** Remove a tag from every event this organizer hosts. Returns rows deleted. */
+export function removeTagFromOrganizer(id: string, tag: string): number {
+  const info = getDb()
+    .prepare(
+      `DELETE FROM event_tags WHERE tag = :tag AND fbid IN
+         (SELECT fbid FROM event_organizers WHERE organizer_id = :id)`,
+    )
+    .run({ id, tag });
+  return Number(info.changes);
+}
+
+/**
+ * Materialize every organizer's default tags onto its events (union). Called at
+ * the end of a scrape so newly scraped events inherit their host's tags, the
+ * same way source tags are applied. Returns total (event, tag) rows inserted.
+ */
+export function applyAllOrganizerTags(): number {
+  const d = getDb();
+  const rows = d
+    .prepare(`SELECT id, tags FROM organizers WHERE tags != '[]'`)
+    .all() as unknown as Array<{ id: string; tags: string }>;
+  let inserted = 0;
+  for (const r of rows) inserted += applyTagsToOrganizer(r.id, parseTagsJson(r.tags));
+  return inserted;
+}
+
+/**
+ * Events that have a URL but no organizer recorded yet — the work-list for the
+ * organizer backfill, which re-fetches each detail page to extract its host(s).
+ */
+export function eventsMissingOrganizers(): Array<{ fbid: string; url: string }> {
+  const d = getDb();
+  return d
+    .prepare(
+      `SELECT fbid, url FROM events
+       WHERE url IS NOT NULL
+         AND fbid NOT IN (SELECT fbid FROM event_organizers)
+       ORDER BY start_ts DESC`,
+    )
+    .all() as unknown as Array<{ fbid: string; url: string }>;
+}
+
+/** Upsert organizers + their links for a single event (used by the backfill). */
+export function persistEventOrganizers(
+  fbid: string,
+  organizers: Organizer[],
+  nowTs: number,
+): number {
+  if (organizers.length === 0) return 0;
+  const d = getDb();
+  const orgStmt = d.prepare(
+    `INSERT INTO organizers (id, name, url, created_at)
+     VALUES (:id, :name, :url, :created_at)
+     ON CONFLICT(id) DO UPDATE SET
+       name=excluded.name,
+       url=COALESCE(excluded.url, organizers.url)`,
+  );
+  const linkStmt = d.prepare(
+    `INSERT OR IGNORE INTO event_organizers (fbid, organizer_id)
+     VALUES (:fbid, :organizer_id)`,
+  );
+  let linked = 0;
+  d.exec("BEGIN");
+  try {
+    for (const o of organizers) {
+      orgStmt.run({ id: o.id, name: o.name, url: o.url, created_at: nowTs });
+      linked += Number(linkStmt.run({ fbid, organizer_id: o.id }).changes);
+    }
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+  return linked;
 }
 
 /** Close the connection (used by tests/CLI to flush cleanly). */

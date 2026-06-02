@@ -14,7 +14,9 @@ import {
   knownPastEventIds,
   recordPastEvents,
   activeSources,
+  listSources,
   applyTagsToSource,
+  applyAllOrganizerTags,
   sourcesByStaleness,
   markSourceScraped,
 } from "../db.js";
@@ -221,6 +223,11 @@ async function scrapeAndStore(sources: Source[]): Promise<number> {
     for (const s of sources)
       if (s.tags.length) tagged += applyTagsToSource(s.url, s.tags);
     if (tagged > 0) console.log(`✓ Applied ${tagged} group tag(s) to events.`);
+    // Likewise materialize each organizer's default tags onto its events, so a
+    // freshly scraped event inherits the tags of its host as well as its group.
+    const orgTagged = applyAllOrganizerTags();
+    if (orgTagged > 0)
+      console.log(`✓ Applied ${orgTagged} organizer tag(s) to events.`);
   }
   return total;
 }
@@ -240,7 +247,11 @@ export async function runScrape(): Promise<number> {
     return 0;
   }
 
-  const purged = purgeSourcesNotIn(sources.map((s) => s.url));
+  // Keep events of every KNOWN source (active or inactive) — only events whose
+  // source was removed from the sources table entirely are purged. This lets
+  // inactive sources (e.g. organizers fetched on demand) retain their events
+  // without being re-scraped here (we only scrape `sources`, the active ones).
+  const purged = purgeSourcesNotIn(listSources().map((s) => s.url));
   if (purged > 0) console.log(`✓ Purged ${purged} event(s) from dropped sources.`);
 
   console.log(`Scraping ${sources.length} source(s)…`);
@@ -264,10 +275,12 @@ export async function syncWatchlist(): Promise<{
 }> {
   migrate();
   const sources = activeSources();
-  const wanted = new Set(sources.map((s) => s.url));
   const have = new Set(distinctSources());
 
-  const purged = purgeSourcesNotIn([...wanted]);
+  // Purge keeps events of every known source (active or inactive); only sources
+  // removed from the table entirely lose their events. We still only scrape new
+  // ACTIVE sources below.
+  const purged = purgeSourcesNotIn(listSources().map((s) => s.url));
   if (purged > 0)
     console.log(`✓ Purged ${purged} event(s) from dropped source(s).`);
 
@@ -288,12 +301,27 @@ export async function syncWatchlist(): Promise<{
 }
 
 /**
+ * Scrape a one-off set of sources on demand and upsert their events, WITHOUT
+ * adding them to the watchlist or purging anything. Backs the organizers page's
+ * "fetch all their events" button. Reuses the shared streaming pipeline, so the
+ * passed source's tags are still materialized onto the events it yields.
+ */
+export async function scrapeSourcesOnce(sources: Source[]): Promise<number> {
+  migrate();
+  if (sources.length === 0) return 0;
+  console.log(`On-demand scrape of ${sources.length} source(s)…`);
+  const n = await scrapeAndStore(sources);
+  console.log(`✓ Upserted ${n} event(s). Total in DB: ${countEvents()}.`);
+  return n;
+}
+
+/**
  * Single-run lock so two scrape processes can never run concurrently (which
  * would double Facebook request volume and raise ban risk). The lock lives next
  * to the DB and stores the owning PID; a stale lock from a dead process is
  * reclaimed automatically.
  */
-function acquireLock(): string {
+export function acquireLock(): string {
   const lockPath = join(dirname(config.dbPath), "scrape.lock");
   if (existsSync(lockPath)) {
     const pid = Number(readFileSync(lockPath, "utf8").trim());

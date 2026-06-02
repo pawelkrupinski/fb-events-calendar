@@ -318,6 +318,12 @@ html.dark .topbar-link {
   opacity: 0.8;
 }
 
+/* "Wszystkie" chip in the city filter — nudged apart from the city chips. */
+.city-all {
+  margin-right: 0.3rem;
+  font-weight: 600;
+}
+
 /* Tags inside the event detail popup. */
 .event-tags {
   margin: 0.4rem 0;

@@ -1,0 +1,92 @@
+/**
+ * Derive a city name from Facebook's free-form `location` string. FB gives us
+ * one address line like "ulica Szewska 20, 61-760 Poznań, Polska" or sometimes
+ * just "Poznań" / "Poznan, Poland" / "Online event". We want the city for the
+ * calendar's city filter, so this pulls the city segment out heuristically:
+ * drop a trailing country, take the last remaining segment, and strip a leading
+ * postal code. It's lossy on messy inputs but right for the common shapes.
+ */
+
+/** Diacritic-/case-fold a string so "Poznań" and "Poznan" compare equal. */
+function fold(s: string): string {
+  return s
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "") // strip combining marks (ń→n, ó→o, …)
+    .replace(/ł/g, "l")
+    .replace(/Ł/g, "l") // ł/Ł have no NFD decomposition; map by hand
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Stable key for a city used to group/compare across spelling variants. So
+ * "Poznań", "Poznan" and "POZNAŃ" all share one filter button.
+ */
+export function cityKey(city: string): string {
+  return fold(city);
+}
+
+// Trailing-country segments we drop before reading the city. Folded keys.
+const COUNTRY_KEYS = new Set([
+  "polska",
+  "poland",
+  "deutschland",
+  "germany",
+  "thailand",
+  "czechia",
+  "czech republic",
+  "ceska republika",
+  "osterreich",
+  "austria",
+  "slovensko",
+  "slovakia",
+  "espana",
+  "spain",
+  "france",
+  "italia",
+  "italy",
+  "nederland",
+  "netherlands",
+  "united kingdom",
+  "united states",
+]);
+
+/**
+ * Best-effort city from a raw location string. Returns null for online/empty
+ * locations or when nothing city-like can be recovered.
+ */
+export function extractCity(location: string | null | undefined): string | null {
+  if (!location) return null;
+  const raw = location.replace(/\s+/g, " ").trim();
+  if (!raw) return null;
+  // Online/virtual events carry no city.
+  if (/^online(\s+event)?$/i.test(raw)) return null;
+
+  const segs = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (segs.length === 0) return null;
+
+  // Peel off trailing country segment(s).
+  while (segs.length > 1 && COUNTRY_KEYS.has(cityKey(segs[segs.length - 1]))) {
+    segs.pop();
+  }
+
+  // The city is normally the last remaining segment, often "<postal> <city>".
+  const city = segs[segs.length - 1]
+    .replace(/^\d{2}-\d{3}\b/, "") // Polish "61-760"
+    .replace(/^\d{4,6}\b/, "") // generic 4–6 digit postal (e.g. German)
+    .replace(/^[-–—\s]+/, "")
+    .trim();
+
+  // Must contain an actual letter to count as a city name.
+  if (!/\p{L}/u.test(city)) return null;
+  // Reject candidates that are clearly a street/venue, not a city: digits
+  // (cities don't carry them once the postal is stripped — "to 61-890"), a
+  // "|" venue separator, or a leading Polish thoroughfare word ("ulica …",
+  // "Plac …"). Better to leave the city null than show a junk filter button.
+  if (/\d/.test(city)) return null;
+  if (city.includes("|")) return null;
+  if (/^(ul\.?|ulica|al\.?|aleja|pl\.?|plac|os\.?|osiedle|rondo|skwer)\b/i.test(city))
+    return null;
+  return city;
+}

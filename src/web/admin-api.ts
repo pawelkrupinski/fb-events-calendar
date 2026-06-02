@@ -52,7 +52,7 @@ export function adminListSources(): AdminSource[] {
 // ── Validation ───────────────────────────────────────────────────────────────
 
 /** Trim, drop blanks, and dedupe (case-insensitive, first spelling wins). */
-function normalizeTags(tags: string[]): string[] {
+export function normalizeTags(tags: string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of tags) {
@@ -67,7 +67,7 @@ function normalizeTags(tags: string[]): string[] {
 }
 
 /** Normalize a Facebook source URL: must be an fb.com URL; canonical trailing slash. */
-function normalizeUrl(url: string): string {
+export function normalizeUrl(url: string): string {
   let u: URL;
   try {
     u = new URL(url.trim());

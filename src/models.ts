@@ -2,6 +2,17 @@
 export type SourceType = "group" | "organizer";
 
 /**
+ * Who hosts an event — Facebook's `event_creator` (and any co-hosts). Keyed by
+ * the host's FB profile id; `url` is the host's profile link (best-effort).
+ * Stored in the `organizers` table, linked to events via `event_organizers`.
+ */
+export interface Organizer {
+  id: string;
+  name: string;
+  url: string | null;
+}
+
+/**
  * Normalized event — the single shape the DB, API and tests agree on.
  * Timestamps are Unix epoch SECONDS (Facebook's native unit), UTC.
  */
@@ -12,6 +23,8 @@ export interface AppEvent {
   endTs: number | null;
   timezone: string | null;
   location: string | null;
+  /** City derived from `location` (e.g. "Poznań"); null when none/online. */
+  city: string | null;
   description: string | null;
   url: string | null;
   coverUrl: string | null;
@@ -23,6 +36,12 @@ export interface AppEvent {
   scrapedAt: number;
   /** Tags on this event (from its group + any per-event edits). */
   tags: string[];
+  /**
+   * Hosts/organizers parsed off the event page. Not a column on `events` —
+   * persisted into `organizers` + `event_organizers` by the upsert, and left
+   * empty when reading a row back (the query layer doesn't re-attach them).
+   */
+  organizers: Organizer[];
 }
 
 /** A watchlist source (group/organizer) as stored in the `sources` table. */
@@ -77,6 +96,7 @@ export interface EventRow {
   end_ts: number | null;
   timezone: string | null;
   location: string | null;
+  city: string | null;
   description: string | null;
   url: string | null;
   cover_url: string | null;
@@ -94,6 +114,7 @@ export function toRow(e: AppEvent): EventRow {
     end_ts: e.endTs,
     timezone: e.timezone,
     location: e.location,
+    city: e.city,
     description: e.description,
     url: e.url,
     cover_url: e.coverUrl,
@@ -112,6 +133,7 @@ export function fromRow(r: EventRow): AppEvent {
     endTs: r.end_ts,
     timezone: r.timezone,
     location: r.location,
+    city: r.city,
     description: r.description,
     url: r.url,
     coverUrl: r.cover_url,
@@ -121,6 +143,8 @@ export function fromRow(r: EventRow): AppEvent {
     scrapedAt: r.scraped_at,
     // Tags live in event_tags, not the events row; populated by the query layer.
     tags: [],
+    // Organizers live in their own tables; not re-attached on read.
+    organizers: [],
   };
 }
 
@@ -133,6 +157,7 @@ export interface CalendarEvent {
   url?: string;
   extendedProps: {
     location: string | null;
+    city: string | null;
     description: string | null;
     source: string;
     sourceType: SourceType;
@@ -151,6 +176,7 @@ export function toCalendarEvent(e: AppEvent): CalendarEvent {
     ...(e.url ? { url: e.url } : {}),
     extendedProps: {
       location: e.location,
+      city: e.city,
       description: e.description,
       source: e.source,
       sourceType: e.sourceType,

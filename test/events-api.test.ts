@@ -20,6 +20,7 @@ function ev(overrides: Partial<AppEvent>): AppEvent {
     endTs: 1_700_003_600,
     timezone: "UTC",
     location: "Somewhere",
+    city: null,
     description: "desc",
     url: "https://fb/x",
     coverUrl: null,
@@ -78,6 +79,21 @@ describe("getCalendarEvents", () => {
     const out = getCalendarEvents(iso(T0 + 29 * DAY), iso(T0 + 31 * DAY));
     const c = out.find((e) => e.id === "c")!;
     expect(c.end).toBeUndefined();
+  });
+
+  it("collapses Facebook's duplicate occurrence ids into one event", () => {
+    // Same title/start/source under two distinct fbids — FB's recurring-event
+    // twin-id quirk. Should surface once, with tags unioned across the twins.
+    const at = T0 + 100 * DAY;
+    upsertEvents([
+      ev({ fbid: "twin-b", title: "Recurring", source: "rsrc", startTs: at, endTs: at + 3600 }),
+      ev({ fbid: "twin-a", title: "Recurring", source: "rsrc", startTs: at, endTs: at + 3600 }),
+    ]);
+    const out = getCalendarEvents(iso(at - DAY), iso(at + DAY)).filter(
+      (e) => e.title === "Recurring",
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0].id).toBe("twin-a"); // lowest fbid kept for stable output
   });
 
   it("defaults to a wide window (now ± 1yr) when params are missing", () => {

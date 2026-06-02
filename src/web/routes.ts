@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { countEvents } from "../db.js";
-import { getCalendarEvents, getSources, getTags } from "./events-api.js";
+import { getCalendarEvents, getSources, getTags, getCities } from "./events-api.js";
 import {
   BadRequest,
   adminListSources,
@@ -11,6 +11,14 @@ import {
   listSourceEvents,
   saveEventTags,
 } from "./admin-api.js";
+import {
+  getOrganizers,
+  listOrganizerEvents,
+  saveOrganizerTags,
+  applyOrganizerTags,
+  addOrganizerSource,
+  fetchOrganizerEvents,
+} from "./organizers-api.js";
 import { triggerSync, isScraping } from "../cron.js";
 
 interface EventsQuery {
@@ -43,6 +51,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   // Tags in use with counts, for the calendar's tag filter.
   app.get("/api/tags", async () => getTags());
+
+  // Cities in use with counts, for the calendar's city filter.
+  app.get("/api/cities", async () => getCities());
 
   app.get("/health", async () => ({ status: "ok", events: countEvents() }));
 
@@ -87,4 +98,35 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const started = triggerSync();
     return { started, scraping: isScraping() };
   });
+
+  // ── Organizers ─────────────────────────────────────────────────────────────
+
+  // All organizers (event hosts) with counts, ordered by number of events.
+  app.get("/api/organizers", async () => getOrganizers());
+
+  // An organizer's events (newest first) with their tags, for per-event tagging.
+  app.get<{ Querystring: { id?: string } }>(
+    "/api/admin/organizers/events",
+    async (req, reply) => guard(reply, () => listOrganizerEvents(req.query)),
+  );
+
+  // Set an organizer's default tags (body: { id, tags, apply? }).
+  app.post("/api/admin/organizers/tags", async (req, reply) =>
+    guard(reply, () => saveOrganizerTags(req.body)),
+  );
+
+  // Apply an organizer's tags to all its events (body: { id, tags? }).
+  app.post("/api/admin/organizers/apply-tags", async (req, reply) =>
+    guard(reply, () => applyOrganizerTags(req.body)),
+  );
+
+  // Add an organizer to the watchlist as a source (body: { id, sync? }).
+  app.post("/api/admin/organizers/add-source", async (req, reply) =>
+    guard(reply, () => addOrganizerSource(req.body, now())),
+  );
+
+  // Scrape all of an organizer's events on demand, once (body: { id }).
+  app.post("/api/admin/organizers/fetch-events", async (req, reply) =>
+    guard(reply, () => fetchOrganizerEvents(req.body, now())),
+  );
 }

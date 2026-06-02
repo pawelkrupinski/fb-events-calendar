@@ -4,7 +4,8 @@ import {
   type BrowserContext,
 } from "playwright";
 import { fbCookies } from "../config.js";
-import type { AppEvent, SourceType } from "../models.js";
+import { extractCity } from "../city.js";
+import type { AppEvent, Organizer, SourceType } from "../models.js";
 
 /**
  * Playwright-based scraper.
@@ -196,6 +197,131 @@ function firstString(html: string, re: RegExp): string | null {
 }
 
 /**
+ * Find a profile URL for a given FB id by looking for an `"id":"<id>"..."url":"…"`
+ * pair within the same JSON object (no `{}` between them). Skips group/event
+ * URLs so a host's personal/page link is returned, never the parent group.
+ */
+function urlForId(html: string, id: string): string | null {
+  const re = new RegExp(
+    `"id":"${id}"[^{}]{0,400}?"url":"((?:[^"\\\\]|\\\\.)*)"`,
+  );
+  const m = html.match(re);
+  if (!m) return null;
+  const url = decodeJsonString(m[1]);
+  if (!url || /\/(events|groups)\//.test(url)) return null;
+  return url;
+}
+
+/**
+ * Given an index pointing at an opening `[` or `{`, return the balanced slice
+ * through its matching close, respecting JSON string escaping (so brackets or
+ * braces inside string values — e.g. a `]` in a name or `\/` in a URL — don't
+ * throw off the depth count). Returns null if unbalanced. Used to carve out a
+ * JSON array/object from the embedded blob without a real parser.
+ */
+function balancedSlice(s: string, openIdx: number): string | null {
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = openIdx; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === "[" || c === "{") depth++;
+    else if (c === "]" || c === "}") {
+      depth--;
+      if (depth === 0) return s.slice(openIdx, i + 1);
+    }
+  }
+  return null;
+}
+
+/** Split an array's inner text into its top-level `{…}` objects (brace-aware). */
+function topLevelObjects(inner: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < inner.length) {
+    if (inner[i] === "{") {
+      const obj = balancedSlice(inner, i);
+      if (!obj) break;
+      out.push(obj);
+      i += obj.length;
+    } else {
+      i++;
+    }
+  }
+  return out;
+}
+
+/**
+ * Parse the event's host(s) — its organizers — from the page HTML.
+ *
+ * Facebook's authoritative, COMPLETE host list lives in the
+ * `event_hosts_that_can_view_guestlist` array: the creator plus every co-host,
+ * each as an object carrying `__typename` (User / Page / Group), `id`, `name`
+ * and `url`. Organizers are NOT only people — Pages and Groups host events too,
+ * so we keep every entry regardless of type (a Group co-host's `/groups/…` URL
+ * is its real link, not something to strip).
+ *
+ * Two things make this fiddly, both learned from real pages:
+ *  - Host objects embed `"__isProfile":"User"` and nested objects
+ *    (profile_picture, …), and fields aren't in a fixed order — so we slice the
+ *    array brace-aware and read each object's fields individually rather than
+ *    matching one rigid shape.
+ *  - The exact same `{"__typename":"User",…}` shape is used all over the page
+ *    for ATTENDEES / connected users. Scoping strictly to the hosts array is
+ *    what keeps guests from being mistaken for organizers.
+ *
+ * `event_creator` is used only as a fallback when the array is absent. Deduped
+ * by id, array order preserved (creator first).
+ */
+export function parseOrganizers(html: string): Organizer[] {
+  const out = new Map<string, Organizer>();
+
+  const marker = '"event_hosts_that_can_view_guestlist":[';
+  const at = html.indexOf(marker);
+  if (at !== -1) {
+    const arr = balancedSlice(html, at + marker.length - 1); // at the '['
+    if (arr) {
+      for (const obj of topLevelObjects(arr.slice(1, -1))) {
+        const id = firstString(obj, /"id":"(\d+)"/);
+        const name = firstString(obj, /"name":"((?:[^"\\]|\\.)*)"/);
+        if (!id || !name || out.has(id)) continue;
+        const url = firstString(obj, /"url":"((?:[^"\\]|\\.)*)"/);
+        out.set(id, {
+          id,
+          name,
+          url: url && /^https?:\/\//.test(url) ? url : null,
+        });
+      }
+    }
+  }
+
+  // Fallback: no host array on the page — take the single event_creator.
+  if (out.size === 0) {
+    const creatorId = firstString(html, /"event_creator":\{[^{}]*?"id":"(\d+)"/);
+    const creatorName = firstString(
+      html,
+      /"event_creator":\{(?:[^{}]|\{[^{}]*\})*?"name":"((?:[^"\\]|\\.)*)"/,
+    );
+    if (creatorId && creatorName) {
+      out.set(creatorId, {
+        id: creatorId,
+        name: creatorName,
+        url: urlForId(html, creatorId),
+      });
+    }
+  }
+
+  return [...out.values()];
+}
+
+/**
  * Pull event fields out of a rendered event page's HTML. The start timestamp is
  * mandatory (an event with no time can't be placed on a calendar) — returns
  * null when it can't be found.
@@ -265,6 +391,7 @@ export function parseEventPage(
     endTs: endTs ?? null,
     timezone: timezone ?? null,
     location: location ?? null,
+    city: extractCity(location),
     description: description ?? null,
     url: stub.url,
     coverUrl: cover ?? null,
@@ -275,7 +402,73 @@ export function parseEventPage(
     // Tags are materialized from the source's defaults after persistence, not
     // parsed off the detail page.
     tags: [],
+    organizers: parseOrganizers(html),
   };
+}
+
+// ── Multi-date events ────────────────────────────────────────────────────────
+
+/** One date of a multi-date event: its own FB event id, url and timestamps. */
+export interface Occurrence {
+  id: string;
+  startTs: number;
+  endTs: number | null;
+  url: string;
+}
+
+/**
+ * Facebook "multiple dates" events expose every date as a sibling event under
+ * `comet_neighboring_siblings`: an array of nodes, each its own event with its
+ * own `id` and `start_timestamp` (+ optional `end_timestamp`). Parse them so
+ * the scraper can store one row per date instead of just the date you happen to
+ * land on. The array normally includes the event being viewed; the caller
+ * dedupes by id. Ordinary single-date events have no such array → returns [].
+ */
+export function parseOccurrences(html: string): Occurrence[] {
+  const marker = '"comet_neighboring_siblings":[';
+  const at = html.indexOf(marker);
+  if (at === -1) return [];
+  const arr = balancedSlice(html, at + marker.length - 1); // at the '['
+  if (!arr) return [];
+  const out: Occurrence[] = [];
+  const seen = new Set<string>();
+  for (const obj of topLevelObjects(arr.slice(1, -1))) {
+    const id = firstString(obj, /"id":"(\d+)"/);
+    const startTs = firstNumber(obj, /"start_timestamp":(\d+)/);
+    if (!id || !startTs || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      startTs,
+      endTs: firstNumber(obj, /"end_timestamp":(\d+)/),
+      url: `https://www.facebook.com/events/${id}/`,
+    });
+  }
+  return out;
+}
+
+/**
+ * Expand a parsed event into one {@link AppEvent} per date. A multi-date event
+ * shares all its details (title, location, cover, organizers…) across dates and
+ * differs only in id/url/timestamps, so we clone the primary event and override
+ * those per occurrence. Single-date events (no siblings) return just `[primary]`.
+ * The primary is always kept (keyed by its own id) even if FB omits it from the
+ * sibling array.
+ */
+export function expandEventDates(primary: AppEvent, html: string): AppEvent[] {
+  const occ = parseOccurrences(html);
+  if (occ.length === 0) return [primary];
+  const byId = new Map<string, AppEvent>([[primary.fbid, primary]]);
+  for (const o of occ) {
+    byId.set(o.id, {
+      ...primary,
+      fbid: o.id,
+      startTs: o.startTs,
+      endTs: o.endTs,
+      url: o.url,
+    });
+  }
+  return [...byId.values()];
 }
 
 // ── Per-source scrape ────────────────────────────────────────────────────────
@@ -556,18 +749,25 @@ export async function scrapeSource(
         if (ev) {
           parsed++;
           consecutiveFails = 0;
-          // Skip events that have already ended (use end time when known,
-          // otherwise the start time) — we only surface upcoming events.
-          // Remember the id so the next run won't re-fetch this detail page.
-          if ((ev.endTs ?? ev.startTs) < nowTs) {
-            errors.push(`event(${stub.id}): in the past, skipped`);
-            pastIds.push(stub.id);
-            onPast(stub.id); // stream to the shared sink right away
-            logStep(tag, `  ↳ "${ev.title}" is in the past, skipped`);
-          } else {
-            events.push(ev);
-            onEvent(ev); // stream to the shared sink right away
-            logStep(tag, `  ↳ "${ev.title}" ✓`);
+          // A multi-date event yields one row per date (each its own fbid);
+          // ordinary events yield just themselves.
+          const occurrences = expandEventDates(ev, html);
+          if (occurrences.length > 1)
+            logStep(tag, `  ↳ "${ev.title}" has ${occurrences.length} dates`);
+          for (const occ of occurrences) {
+            // Skip dates that have already ended (use end time when known,
+            // otherwise the start time) — we only surface upcoming events.
+            // Remember the id so the next run won't re-fetch this detail page.
+            if ((occ.endTs ?? occ.startTs) < nowTs) {
+              errors.push(`event(${occ.fbid}): in the past, skipped`);
+              pastIds.push(occ.fbid);
+              onPast(occ.fbid); // stream to the shared sink right away
+              logStep(tag, `  ↳ "${occ.title}" is in the past, skipped`);
+            } else {
+              events.push(occ);
+              onEvent(occ); // stream to the shared sink right away
+              logStep(tag, `  ↳ "${occ.title}" ✓`);
+            }
           }
         } else {
           errors.push(`event(${stub.id}): no start time found`);

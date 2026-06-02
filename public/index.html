@@ -15,6 +15,7 @@
     <header class="topbar">
       <h1>Wydarzenia FB</h1>
       <div class="topbar-right">
+        <a class="topbar-link" href="/organizers.html">👤 Organizatorzy</a>
         <a class="topbar-link" href="/admin.html">⚙ Grupy i tagi</a>
         <label class="cal-check">
           <input type="checkbox" id="dark-mode" />
@@ -64,6 +65,26 @@
         </div>
         <div id="tag-filters-body" class="filters-body">
           <div id="tag-list" class="tag-list"></div>
+        </div>
+      </section>
+
+      <!-- City filter: chips, "include" semantics — "Wszystkie" = show all. -->
+      <section
+        id="city-filters"
+        class="filters tag-filters hidden"
+        aria-label="Filtruj wg miasta"
+      >
+        <div class="filters-head">
+          <button
+            id="city-filters-toggle"
+            class="filters-toggle"
+            aria-expanded="true"
+          >
+            Miasta <span id="city-filters-summary" class="filters-summary"></span>
+          </button>
+        </div>
+        <div id="city-filters-body" class="filters-body">
+          <div id="city-list" class="tag-list"></div>
         </div>
       </section>
 

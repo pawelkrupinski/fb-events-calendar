@@ -1,6 +1,7 @@
 import cron, { type ScheduledTask } from "node-cron";
 import { config } from "./config.js";
-import { runScrape, syncWatchlist } from "./scraper/run.js";
+import { runScrape, syncWatchlist, scrapeSourcesOnce } from "./scraper/run.js";
+import type { Source } from "./models.js";
 
 let running = false;
 
@@ -43,6 +44,18 @@ async function tick(): Promise<void> {
 export function triggerSync(): boolean {
   if (running) return false;
   void guarded("admin-sync", syncWatchlist);
+  return true;
+}
+
+/**
+ * Kick off a one-off, on-demand scrape of the given sources (e.g. the
+ * organizers page's "fetch all their events" button) in the background, sharing
+ * the cron lock. Returns whether it started (false = a scrape is already
+ * running). Does not add the sources to the watchlist.
+ */
+export function triggerFetch(sources: Source[]): boolean {
+  if (running) return false;
+  void guarded("organizer-fetch", () => scrapeSourcesOnce(sources));
   return true;
 }
 

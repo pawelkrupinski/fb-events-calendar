@@ -8,6 +8,7 @@ const COLORS = {
 
 const LS_KEY = "fbcal.disabledSources"; // store the DISABLED set (empty = all on)
 const LS_TAGS = "fbcal.selectedTags"; // store the SELECTED tags (empty = all on)
+const LS_CITIES = "fbcal.selectedCities"; // SELECTED city keys (empty = all on)
 const LS_HIDE_LONG = "fbcal.hideLong"; // hide events spanning more than 3 days
 const LS_DARK = "fbcal.dark"; // dark mode toggle
 const MAX_EVENT_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
@@ -136,6 +137,8 @@ const DAY_NAMES = ["Niedz.", "Pon.", "Wt.", "Śr.", "Czw.", "Pt.", "Sob."];
 const disabled = new Set(loadDisabled());
 /** Tags the user has switched ON. Empty = no tag filtering (show all). */
 const selectedTags = new Set(loadSelectedTags());
+/** City keys switched ON. Empty = no city filtering (show all). */
+const selectedCities = new Set(loadSelectedCities());
 /** Whether to hide events spanning more than 3 days. */
 let hideLong = localStorage.getItem(LS_HIDE_LONG) === "1";
 /** source URL → friendly label, for the event body. */
@@ -168,6 +171,39 @@ function matchesTags(ev) {
   if (selectedTags.size === 0) return true;
   const tags = ev.extendedProps.tags || [];
   return tags.some((t) => selectedTags.has(t));
+}
+
+function loadSelectedCities() {
+  try {
+    return JSON.parse(localStorage.getItem(LS_CITIES) || "[]");
+  } catch {
+    return [];
+  }
+}
+function saveSelectedCities() {
+  localStorage.setItem(LS_CITIES, JSON.stringify([...selectedCities]));
+}
+
+/**
+ * Stable city key — must match the backend's cityKey() so "Poznań"/"Poznan"
+ * filter together. Folds diacritics + case (ł has no NFD form; mapped by hand).
+ */
+function cityKey(city) {
+  return String(city)
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/ł/g, "l")
+    .replace(/Ł/g, "l")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** True if the event passes the city filter (none selected = all pass). */
+function matchesCity(ev) {
+  if (selectedCities.size === 0) return true;
+  const city = ev.extendedProps.city;
+  return city != null && selectedCities.has(cityKey(city));
 }
 
 /**
@@ -226,6 +262,90 @@ async function buildTagFilters(onChange) {
     });
     listEl.appendChild(chip);
   }
+  syncSummary();
+}
+
+/**
+ * Build the city-filter chips from /api/cities and wire the toggles. A leading
+ * "Wszystkie" chip clears the selection (show all); each city chip toggles its
+ * folded key. "Include" semantics: none selected = nothing filtered. Hides the
+ * section when no cities exist yet.
+ */
+async function buildCityFilters(onChange) {
+  const section = document.getElementById("city-filters");
+  const listEl = document.getElementById("city-list");
+  const summaryEl = document.getElementById("city-filters-summary");
+
+  let cities = [];
+  try {
+    const res = await fetch("/api/cities");
+    if (res.ok) cities = await res.json();
+  } catch {
+    /* leave empty */
+  }
+
+  if (cities.length === 0) {
+    section.classList.add("hidden");
+    return;
+  }
+  section.classList.remove("hidden");
+
+  // Drop selected city keys that no longer exist.
+  const present = new Set(cities.map((c) => c.key));
+  for (const k of [...selectedCities]) if (!present.has(k)) selectedCities.delete(k);
+  saveSelectedCities();
+
+  function syncSummary() {
+    summaryEl.textContent = selectedCities.size
+      ? `(${selectedCities.size} wybrane)`
+      : "(wszystkie)";
+  }
+
+  listEl.innerHTML = "";
+
+  // "Wszystkie" chip — on when no city is selected; clicking it shows all.
+  const allChip = document.createElement("button");
+  allChip.type = "button";
+  allChip.className = "tag-chip city-all";
+  allChip.textContent = "Wszystkie";
+  const syncAllChip = () =>
+    allChip.classList.toggle("is-on", selectedCities.size === 0);
+  allChip.addEventListener("click", () => {
+    if (selectedCities.size === 0) return;
+    selectedCities.clear();
+    saveSelectedCities();
+    for (const c of listEl.querySelectorAll(".city-chip")) {
+      c.classList.remove("is-on");
+      c.setAttribute("aria-pressed", "false");
+    }
+    syncAllChip();
+    syncSummary();
+    onChange();
+  });
+  listEl.appendChild(allChip);
+
+  for (const { city, key, count } of cities) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "tag-chip city-chip";
+    chip.dataset.cityKey = key;
+    chip.setAttribute("aria-pressed", String(selectedCities.has(key)));
+    chip.classList.toggle("is-on", selectedCities.has(key));
+    chip.innerHTML = `${escapeHtml(city)} <span class="tag-chip-count">${count}</span>`;
+    chip.addEventListener("click", () => {
+      if (selectedCities.has(key)) selectedCities.delete(key);
+      else selectedCities.add(key);
+      chip.classList.toggle("is-on", selectedCities.has(key));
+      chip.setAttribute("aria-pressed", String(selectedCities.has(key)));
+      saveSelectedCities();
+      syncAllChip();
+      syncSummary();
+      onChange();
+    });
+    listEl.appendChild(chip);
+  }
+
+  syncAllChip();
   syncSummary();
 }
 
@@ -441,6 +561,7 @@ document.addEventListener("DOMContentLoaded", () => {
         (ev) =>
           !disabled.has(ev.extendedProps.source) &&
           matchesTags(ev) &&
+          matchesCity(ev) &&
           !(hideLong && isLongEvent(ev)),
       );
       calendar.clear();

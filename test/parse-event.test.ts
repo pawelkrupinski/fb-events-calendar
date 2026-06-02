@@ -1,5 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { parseEventPage, eventsUrl, type EventStub } from "../src/scraper/facebook.js";
+import {
+  parseEventPage,
+  parseOrganizers,
+  parseOccurrences,
+  expandEventDates,
+  eventsUrl,
+  type EventStub,
+} from "../src/scraper/facebook.js";
 
 const stub: EventStub = {
   id: "123",
@@ -44,6 +51,7 @@ describe("parseEventPage", () => {
     expect(e.startTs).toBe(1700000000);
     expect(e.endTs).toBe(1700003600);
     expect(e.location).toBe("ulica Testowa 1, Poznań");
+    expect(e.city).toBe("Poznań");
     expect(e.coverUrl).toBe("https://img/cover.jpg");
     expect(e.description).toBe("Come along");
     expect(e.source).toBe("grp-url");
@@ -105,5 +113,118 @@ describe("parseEventPage", () => {
     const h = `{"start_timestamp":1700000000}{"cover_photo":{"photo":{"viewer_image":{"height":1,"width":2,"uri":"https:\\/\\/img\\/c.jpg"}}}}`;
     const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
     expect(e.coverUrl).toBe("https://img/c.jpg");
+  });
+
+  it("attaches organizers parsed from event_creator", () => {
+    const h = `<title>T</title>{"start_timestamp":1700000000}{"event_creator":{"__typename":"User","name":"Host A","id":"42","profile_picture":{}}}`;
+    const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
+    expect(e.organizers).toEqual([{ id: "42", name: "Host A", url: null }]);
+  });
+});
+
+describe("parseOccurrences / expandEventDates (multi-date events)", () => {
+  // FB "multiple dates" events list every date as a sibling event, each its own
+  // node with its own id + start/end timestamps.
+  const siblings =
+    `"comet_neighboring_siblings":[` +
+    `{"__typename":"Event","id":"111","start_timestamp":1700000000,"end_timestamp":1700003600},` +
+    `{"__typename":"Event","id":"222","start_timestamp":1700604800},` + // no end
+    `{"__typename":"Event","id":"333","start_timestamp":1701209600,"end_timestamp":1701213200}` +
+    `]`;
+
+  it("returns [] for an ordinary single-date event", () => {
+    expect(parseOccurrences(`{"start_timestamp":1700000000}`)).toEqual([]);
+  });
+
+  it("parses each sibling's id, url and timestamps", () => {
+    const occ = parseOccurrences(siblings);
+    expect(occ).toEqual([
+      {
+        id: "111",
+        startTs: 1700000000,
+        endTs: 1700003600,
+        url: "https://www.facebook.com/events/111/",
+      },
+      {
+        id: "222",
+        startTs: 1700604800,
+        endTs: null,
+        url: "https://www.facebook.com/events/222/",
+      },
+      {
+        id: "333",
+        startTs: 1701209600,
+        endTs: 1701213200,
+        url: "https://www.facebook.com/events/333/",
+      },
+    ]);
+  });
+
+  it("expands a multi-date event into one row per date, sharing details", () => {
+    const html = `<title>Weekly Jam | Facebook</title>{"start_timestamp":1700000000,"end_timestamp":1700003600}${siblings}{"one_line_address":"Klub X, Pozna\\u0144"}`;
+    const primary = parseEventPage(html, "Weekly Jam | Facebook", stub, "src", "organizer", 1)!;
+    const rows = expandEventDates(primary, html);
+
+    // stub id 123 (the page we landed on) + 3 siblings, deduped by id.
+    expect(rows.map((r) => r.fbid).sort()).toEqual(["111", "123", "222", "333"]);
+    // Every row keeps the shared details…
+    for (const r of rows) {
+      expect(r.title).toBe("Weekly Jam");
+      expect(r.location).toBe("Klub X, Poznań");
+      expect(r.source).toBe("src");
+    }
+    // …but each carries its own date + url.
+    const byId = Object.fromEntries(rows.map((r) => [r.fbid, r]));
+    expect(byId["222"].startTs).toBe(1700604800);
+    expect(byId["222"].endTs).toBeNull();
+    expect(byId["222"].url).toBe("https://www.facebook.com/events/222/");
+  });
+
+  it("returns just the event itself when there are no siblings", () => {
+    const html = `{"start_timestamp":1700000000}`;
+    const primary = parseEventPage(html, "T", stub, "src", "group", 1)!;
+    expect(expandEventDates(primary, html).map((r) => r.fbid)).toEqual(["123"]);
+  });
+});
+
+describe("parseOrganizers", () => {
+  // The real FB shapes: hosts live in event_hosts_that_can_view_guestlist, each
+  // with __typename (User/Page/Group) + __isProfile + nested objects, fields in
+  // no fixed order. Pages AND Groups are valid co-organizers and are kept; only
+  // the hosts array is scanned, so attendees with the same shape are excluded.
+  const html = [
+    `{"event_creator":{"__typename":"User","__isProfile":"User","name":"Alan Solski","id":"1237272891"}}`,
+    `"event_hosts_that_can_view_guestlist":[`,
+    `{"__typename":"User","__isProfile":"User","id":"1237272891","name":"Alan Solski","profile_picture":{"uri":"x"},"url":"https:\\/\\/www.facebook.com\\/alan.solski"},`,
+    `{"__typename":"User","__isProfile":"User","id":"555","name":"Co Host","url":"https:\\/\\/www.facebook.com\\/co.host"},`,
+    `{"__typename":"Group","id":"999","name":"Poznań Wydarzenia","url":"https:\\/\\/www.facebook.com\\/groups\\/pozwyd\\/"}],`,
+    // An ATTENDEE elsewhere on the page — same JSON shape, must NOT be captured.
+    `"connected_users":[{"__typename":"User","id":"888","name":"Random Guest","url":"https:\\/\\/www.facebook.com\\/guest"}]`,
+  ].join("");
+
+  it("captures every host (multiple co-hosts + a Group), keeps the group's url, excludes attendees", () => {
+    const orgs = parseOrganizers(html);
+    expect(orgs.map((o) => o.id)).toEqual(["1237272891", "555", "999"]); // guest 888 excluded
+    expect(orgs[0]).toEqual({
+      id: "1237272891",
+      name: "Alan Solski",
+      url: "https://www.facebook.com/alan.solski", // resolved from the array entry
+    });
+    expect(orgs[1].name).toBe("Co Host");
+    // A Group co-organizer is kept, with its /groups/ link intact.
+    expect(orgs[2]).toEqual({
+      id: "999",
+      name: "Poznań Wydarzenia",
+      url: "https://www.facebook.com/groups/pozwyd/",
+    });
+  });
+
+  it("returns [] when no host info is present", () => {
+    expect(parseOrganizers(`{"start_timestamp":1}`)).toEqual([]);
+  });
+
+  it("keeps the creator with a null url when none is exposed", () => {
+    const h = `{"event_creator":{"__typename":"User","name":"Solo","id":"7","profile_picture":{}}}`;
+    expect(parseOrganizers(h)).toEqual([{ id: "7", name: "Solo", url: null }]);
   });
 });
