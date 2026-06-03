@@ -356,13 +356,14 @@ export function parseEventPage(
 
   // On an event page the document <title> is the event name (og:title is often
   // empty); fall back to og:title, then the list-stub text. FB prepends an
-  // unread-notification badge like "(6) " and appends " | Facebook" — strip both.
+  // unread-notification badge like "(6) " (or an interested/going count like
+  // "(20+) ") and appends " | Facebook" — strip both.
   let title = (docTitle || metaContent(html, "og:title") || stub.name || "")
     .replace(/\s*\|\s*Facebook\s*$/i, "")
-    .replace(/^\(\d+\)\s*/, "")
+    .replace(/^\(\d+\+?\)\s*/, "")
     .trim();
   if (!title || title.toLowerCase() === "facebook") {
-    title = (stub.name || "(untitled event)").replace(/^\(\d+\)\s*/, "");
+    title = (stub.name || "(untitled event)").replace(/^\(\d+\+?\)\s*/, "");
   }
 
   // FB serves a JS shell with NO og:* meta tags, so read the embedded JSON.

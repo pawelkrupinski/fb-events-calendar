@@ -109,6 +109,12 @@ describe("parseEventPage", () => {
     expect(e.title).toBe("Poznańskie Halloween");
   });
 
+  it("strips the FB interested/going count badge like '(20+) '", () => {
+    const h = `{"start_timestamp":1700000000}`;
+    const e = parseEventPage(h, "(20+) Music Tribe Camp 2026 | Facebook", stub, "s", "group", 1)!;
+    expect(e.title).toBe("Music Tribe Camp 2026");
+  });
+
   it("reads cover from the triple-nested cover_photo.viewer_image", () => {
     const h = `{"start_timestamp":1700000000}{"cover_photo":{"photo":{"viewer_image":{"height":1,"width":2,"uri":"https:\\/\\/img\\/c.jpg"}}}}`;
     const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
