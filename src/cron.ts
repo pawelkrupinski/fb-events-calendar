@@ -90,6 +90,18 @@ export function triggerSync(): boolean {
   return true;
 }
 
+/**
+ * Kick off the full scheduled scrape on demand — the exact same `tick()` the
+ * cron fires, so it shares the lock, logs to the same place, and inherits the
+ * dead-FB-session retry + alerting. Returns whether it started (false = a
+ * scrape was already running). Does not wait for completion.
+ */
+export function triggerScrape(): boolean {
+  if (running) return false;
+  void tick();
+  return true;
+}
+
 // ── On-demand fetch queue ────────────────────────────────────────────────────
 
 /** One queued on-demand organizer fetch. */

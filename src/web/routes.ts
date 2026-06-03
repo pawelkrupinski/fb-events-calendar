@@ -24,7 +24,7 @@ import {
   recentlyFetchedEvents,
 } from "./organizers-api.js";
 import { getRecentRuns, getRunEvents } from "./stats-api.js";
-import { triggerSync, isScraping } from "../cron.js";
+import { triggerSync, triggerScrape, isScraping } from "../cron.js";
 
 interface EventsQuery {
   start?: string;
@@ -106,6 +106,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // Kick off a background sync (scrape newly-added sources, purge dropped).
   app.post("/api/admin/sync", async () => {
     const started = triggerSync();
+    return { started, scraping: isScraping() };
+  });
+
+  // Kick off the full scheduled scrape now (same run the cron fires).
+  app.post("/api/admin/scrape-now", async () => {
+    const started = triggerScrape();
     return { started, scraping: isScraping() };
   });
 

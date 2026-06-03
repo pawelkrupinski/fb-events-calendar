@@ -435,5 +435,18 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  document.getElementById("scrape-btn").addEventListener("click", async () => {
+    try {
+      const r = await api("POST", "/api/admin/scrape-now");
+      setStatus(
+        r.started
+          ? "Pełne skanowanie uruchomione w tle — postęp w logu skanowania."
+          : "Pobieranie już trwa — spróbuj ponownie później.",
+      );
+    } catch (err) {
+      setStatus(err.message, true);
+    }
+  });
+
   loadSources();
 });
