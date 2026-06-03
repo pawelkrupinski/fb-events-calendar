@@ -141,6 +141,8 @@ const selectedTags = new Set(loadSelectedTags());
 const selectedCities = new Set(loadSelectedCities());
 /** Whether to hide events spanning more than 3 days. */
 let hideLong = localStorage.getItem(LS_HIDE_LONG) === "1";
+/** Case-insensitive substring the title must contain. "" = no name filter. */
+let searchQuery = "";
 /** source URL → friendly label, for the event body. */
 const labelBySource = new Map();
 
@@ -550,7 +552,26 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  /** Fetch the visible range, drop disabled sources, and (re)draw events. */
+  /** Events fetched for the visible range, before client-side filtering. */
+  let loadedEvents = [];
+
+  /** Apply every active filter to the loaded events and (re)draw — no refetch,
+   *  so name-search keystrokes re-filter the already-loaded range instantly. */
+  function draw() {
+    const q = searchQuery.trim().toLowerCase();
+    const visible = loadedEvents.filter(
+      (ev) =>
+        !disabled.has(ev.extendedProps.source) &&
+        matchesTags(ev) &&
+        matchesCity(ev) &&
+        !(hideLong && isLongEvent(ev)) &&
+        (!q || ev.title.toLowerCase().includes(q)),
+    );
+    calendar.clear();
+    calendar.createEvents(visible.map(adaptEvent));
+  }
+
+  /** Fetch the visible range, then draw through the active filters. */
   async function refresh() {
     updateTitle();
     const start = calendar.getDateRangeStart().toDate();
@@ -563,16 +584,8 @@ document.addEventListener("DOMContentLoaded", () => {
       )}&end=${encodeURIComponent(endPad.toISOString())}`;
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      const visible = data.filter(
-        (ev) =>
-          !disabled.has(ev.extendedProps.source) &&
-          matchesTags(ev) &&
-          matchesCity(ev) &&
-          !(hideLong && isLongEvent(ev)),
-      );
-      calendar.clear();
-      calendar.createEvents(visible.map(adaptEvent));
+      loadedEvents = await res.json();
+      draw();
     } catch (err) {
       console.error("Failed to load events", err);
     }
@@ -590,6 +603,13 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("nav-today").addEventListener("click", () => {
     calendar.today();
     refresh();
+  });
+
+  // Search by event name — re-filters the loaded range as you type (no refetch).
+  const searchEl = document.getElementById("event-search");
+  searchEl.addEventListener("input", () => {
+    searchQuery = searchEl.value;
+    draw();
   });
 
   // "Hide 3+ day events" toggle — persisted across reloads.
