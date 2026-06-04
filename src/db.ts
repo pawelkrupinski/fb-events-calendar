@@ -46,12 +46,14 @@ export function migrate(): void {
       scraped_at  INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_events_start ON events (start_ts);
-    -- Drives the duplicate-occurrence guard: Facebook exposes recurring-event
-    -- occurrences under several fbids sharing one (title, start, source). We
-    -- keep a single canonical row per occurrence; this index makes the
+    -- Drives the duplicate-occurrence guard: the same occurrence reaches us
+    -- under several fbids sharing one (title, start) — both from Facebook's
+    -- recurring-event quirk and from the same event being surfaced by more than
+    -- one watched group/organizer. We keep a single canonical row per
+    -- occurrence regardless of which source found it; this index makes the
     -- per-upsert twin lookup cheap.
     CREATE INDEX IF NOT EXISTS idx_events_occurrence
-      ON events (title, start_ts, source);
+      ON events (title, start_ts);
 
     -- Events we fetched and found already over. We don't store them as real
     -- events (they'd never show on the calendar), but we remember their ids so
@@ -281,19 +283,21 @@ function mergeTwinInto(d: DatabaseSync, keep: string, drop: string): void {
 }
 
 /**
- * Collapse already-stored duplicate occurrences. Facebook exposes each
- * occurrence of a recurring event under several distinct fbids that share one
- * (title, start, source); dedup-by-PK can't catch them, so the archive can hold
- * twins. Keep one canonical row per occurrence (lowest fbid, matching the
- * calendar's display dedup) and fold the rest into it. Idempotent — a no-op
- * once there are no duplicates. Returns the number of rows removed.
+ * Collapse already-stored duplicate occurrences. The same occurrence reaches
+ * us under several distinct fbids sharing one (title, start) — Facebook exposes
+ * recurring-event occurrences under multiple ids, and the same event surfaces
+ * from more than one watched group/organizer. Dedup-by-PK can't catch them, so
+ * the archive can hold twins. Keep one canonical row per occurrence (lowest
+ * fbid, matching the calendar's display dedup) and fold the rest into it,
+ * regardless of which source found each twin. Idempotent — a no-op once there
+ * are no duplicates. Returns the number of rows removed.
  */
 export function dedupeStoredEvents(): number {
   const d = getDb();
   const groups = d
     .prepare(
       `SELECT group_concat(fbid) AS fbids FROM events
-       GROUP BY title, start_ts, source HAVING COUNT(*) > 1`,
+       GROUP BY title, start_ts HAVING COUNT(*) > 1`,
     )
     .all() as unknown as Array<{ fbids: string }>;
   if (groups.length === 0) return 0;
@@ -321,11 +325,13 @@ export function dedupeStoredEvents(): number {
  * Upsert events by fbid. Re-scrapes refresh existing rows in place, so the
  * archive grows monotonically (past events are kept).
  *
- * Guards against Facebook's recurring-event duplicates: occurrences arrive
- * under several fbids sharing one (title, start, source). We keep a single
- * canonical row per occurrence (lowest fbid) — a later twin is dropped, and an
- * incoming canonical absorbs any higher-fbid twin already stored. Returns the
- * number of rows actually written (skipped duplicates don't count).
+ * Guards against duplicate occurrences: the same occurrence arrives under
+ * several fbids sharing one (title, start) — from Facebook's recurring-event
+ * quirk and from the same event being surfaced by more than one watched
+ * group/organizer. We keep a single canonical row per occurrence (lowest fbid)
+ * regardless of source — a later twin is dropped, and an incoming canonical
+ * absorbs any higher-fbid twin already stored. Returns the number of rows
+ * actually written (skipped duplicates don't count).
  */
 export function upsertEvents(events: AppEvent[]): number {
   if (events.length === 0) return 0;
@@ -364,11 +370,12 @@ export function upsertEvents(events: AppEvent[]): number {
     `INSERT OR IGNORE INTO event_organizers (fbid, organizer_id)
      VALUES (:fbid, :organizer_id)`,
   );
-  // Other fbids already stored for this event's (title, start, source) — the
-  // signature of Facebook's recurring-event duplicate ids.
+  // Other fbids already stored for this event's (title, start) — the signature
+  // of a duplicate occurrence, whether from Facebook's recurring-event ids or
+  // the same event surfaced by a different watched group/organizer.
   const twinStmt = d.prepare(
     `SELECT fbid FROM events
-     WHERE title = :title AND start_ts = :start_ts AND source = :source
+     WHERE title = :title AND start_ts = :start_ts
        AND fbid != :fbid`,
   );
   // Drop events hosted by an ignored organizer — they must never be persisted.
@@ -382,7 +389,6 @@ export function upsertEvents(events: AppEvent[]): number {
         twinStmt.all({
           title: e.title,
           start_ts: e.startTs,
-          source: e.source,
           fbid: e.fbid,
         }) as unknown as Array<{ fbid: string }>
       ).map((r) => r.fbid);

@@ -67,7 +67,14 @@ beforeAll(() => {
     // Distinct start so the duplicate-occurrence guard treats it as its own
     // event, not a twin of e1 (same title/source).
     ev({ fbid: "e2", startTs: NOW + 3600, endTs: NOW + 7200 }),
-    ev({ fbid: "e3", source: "https://www.facebook.com/groups/other/" }),
+    // Distinct start too: otherwise it shares e1's (title, start) and the
+    // cross-source occurrence guard would (correctly) merge it into e1.
+    ev({
+      fbid: "e3",
+      startTs: NOW + 7200,
+      endTs: NOW + 10800,
+      source: "https://www.facebook.com/groups/other/",
+    }),
   ]);
 });
 

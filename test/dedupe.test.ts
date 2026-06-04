@@ -8,7 +8,7 @@ import type { AppEvent } from "../src/models.js";
 const tmp = mkdtempSync(join(tmpdir(), "fbcal-dedupe-"));
 process.env.DB_PATH = join(tmp, "test.db");
 
-const { migrate, upsertEvents, eventsForSource, applyTagsToEvent, dedupeStoredEvents, closeDb } =
+const { migrate, upsertEvents, eventsForSource, applyTagsToEvent, dedupeStoredEvents, getDb, closeDb } =
   await import("../src/db.js");
 
 function ev(overrides: Partial<AppEvent>): AppEvent {
@@ -71,7 +71,32 @@ describe("upsertEvents duplicate-occurrence guard", () => {
     expect(kept.tags).toEqual(["climbing"]);
   });
 
-  it("dedupeStoredEvents is a no-op once the archive is clean", () => {
-    expect(dedupeStoredEvents()).toBe(0);
+  it("merges twins found under different sources (same title+start)", () => {
+    // The same occurrence surfaced by two different groups: distinct fbids,
+    // distinct sources, one title+start. Must collapse to one canonical row.
+    upsertEvents([
+      ev({ fbid: "src-zzz", title: "Cross", startTs: 2_000_000_000, endTs: 2_000_003_600, source: "grpA" }),
+      ev({ fbid: "src-aaa", title: "Cross", startTs: 2_000_000_000, endTs: 2_000_003_600, source: "grpB" }),
+    ]);
+    expect(eventsForSource("grpA").filter((r) => r.title === "Cross")).toHaveLength(0);
+    const kept = eventsForSource("grpB").filter((r) => r.title === "Cross");
+    expect(kept.map((r) => r.fbid)).toEqual(["src-aaa"]);
+  });
+
+  it("dedupeStoredEvents collapses cross-source twins from a pre-fix archive", () => {
+    // Simulate the archive as it looked before this fix: two rows, same
+    // title+start, different sources and fbids — inserted raw to bypass the
+    // (now cross-source) upsert guard. The cleanup must fold them into one.
+    const d = getDb();
+    const ins = d.prepare(
+      `INSERT INTO events (fbid, title, start_ts, end_ts, source, source_type, scraped_at)
+       VALUES (:fbid, :title, :start, :end, :source, 'group', 1)`,
+    );
+    ins.run({ fbid: "leg-bbb", title: "Legacy", start: 2_100_000_000, end: 2_100_003_600, source: "grpA" });
+    ins.run({ fbid: "leg-aaa", title: "Legacy", start: 2_100_000_000, end: 2_100_003_600, source: "grpB" });
+    expect(dedupeStoredEvents()).toBe(1);
+    const kept = eventsForSource("grpB").filter((r) => r.title === "Legacy");
+    expect(kept.map((r) => r.fbid)).toEqual(["leg-aaa"]);
+    expect(dedupeStoredEvents()).toBe(0); // idempotent
   });
 });
