@@ -56,7 +56,9 @@ async function login(context: BrowserContext): Promise<void> {
 
 async function main(): Promise<void> {
   const mode = process.argv.includes("--login") ? "login" : "refresh";
-  const context = await launchProfile(mode === "login");
+  // Login needs a visible window so you can type credentials / 2FA; the
+  // scheduled refresh runs headless.
+  const context = await launchProfile(/* headless */ mode === "refresh");
 
   try {
     if (mode === "login") {
