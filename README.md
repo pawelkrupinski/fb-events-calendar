@@ -66,12 +66,19 @@ npm run fb:login     # opens a Chromium window — log in once (incl. 2FA)
 npm run fb:refresh   # reloads FB, writes the current c_user/xs/datr into .env
 ```
 
-`fb:refresh` is headless and safe to run on a schedule (e.g. before each
-scrape): it reloads Facebook in the persistent profile so the server rotates a
-fresh `xs`, then copies the live cookies into `.env`. It exits non-zero if the
-session has truly died, so the dead-session alert still fires — at which point
-re-run `fb:login` once. The profile lives in `data/fb-profile` (gitignored) and
-is separate from your everyday browser.
+`fb:refresh` is headless: it reloads Facebook in the persistent profile so the
+server rotates a fresh `xs`, then copies the live cookies into `.env`. It exits
+non-zero if the session has truly died, so the dead-session alert still fires —
+at which point re-run `fb:login` once. The profile lives in `data/fb-profile`
+(gitignored) and is separate from your everyday browser.
+
+**This runs automatically.** Once you've done `fb:login`, every scrape — the
+cron run, the admin "Skanuj teraz" / sync buttons, and the organizer "Pobierz
+wydarzenia" on-demand fetch — refreshes the session from the profile first
+(throttled to at most once per 10 min, best-effort, never blocks the scrape).
+So in normal use the `.env` cookies keep themselves valid and you only touch
+`fb:login` when the underlying login finally dies. `fb:refresh` remains the
+manual/scheduled trigger if you want one.
 
 ### 2. Watchlist
 

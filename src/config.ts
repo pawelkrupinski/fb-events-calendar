@@ -51,6 +51,32 @@ export const config = {
   dbPath: resolve(ROOT, parsedEnv.DB_PATH),
 };
 
+/** The .env keys this app reads as Facebook session cookies. */
+const FB_ENV_KEYS = [
+  "FB_C_USER",
+  "FB_XS",
+  "FB_DATR",
+  "FB_SB",
+  "FB_FR",
+] as const;
+
+/**
+ * Push freshly-fetched FB cookies into the running process. `config` is parsed
+ * once at import, so the long-lived web server (9001) won't see a rewritten
+ * .env mid-flight — this updates both `config` and `process.env` so the next
+ * fbCookies() call returns the new values, no restart needed. Keyed by .env
+ * name (FB_C_USER, FB_XS, …); unknown keys are ignored.
+ */
+export function applyFbCookies(updates: Record<string, string>): void {
+  const target = config as { [k: string]: unknown };
+  for (const key of FB_ENV_KEYS) {
+    const value = updates[key];
+    if (value === undefined) continue;
+    target[key] = value;
+    process.env[key] = value;
+  }
+}
+
 export interface FbCookies {
   c_user: string;
   xs: string;

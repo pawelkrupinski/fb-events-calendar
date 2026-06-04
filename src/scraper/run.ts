@@ -26,6 +26,7 @@ import {
 } from "../db.js";
 import type { AppEvent, Source } from "../models.js";
 import { openSession, scrapeSource, sourcePause, isLoggedIn } from "./facebook.js";
+import { ensureFreshSession } from "./fb-session.js";
 
 /**
  * How many sources to scrape at once. Each runs on its own page within the one
@@ -174,6 +175,14 @@ async function scrapeAndStore(
   const pastSink = new BatchSink<string>("past", (batch) =>
     recordPastEvents(batch, nowTs),
   );
+
+  // Pull a freshly-rotated session out of the dedicated browser profile (if
+  // logged in) and into .env + this process before opening the scrape session,
+  // so an expired/rotated xs is recovered automatically. Best-effort and
+  // throttled — see ensureFreshSession; if it can't help, the logged-out check
+  // below still catches a dead session.
+  await ensureFreshSession();
+
   const session = await openSession();
 
   // Fail fast if auth cookies are configured but the session is logged out (an
