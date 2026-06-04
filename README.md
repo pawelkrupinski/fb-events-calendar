@@ -58,6 +58,21 @@ FB_XS=...
 These expire periodically — if scrapes start returning nothing, re-paste them.
 (Public events scrape without cookies, but groups generally won't.)
 
+**Or let it self-refresh.** Instead of hand-copying, log in once to a dedicated
+Playwright profile and let a script keep `.env` fresh:
+
+```
+npm run fb:login     # opens a Chromium window — log in once (incl. 2FA)
+npm run fb:refresh   # reloads FB, writes the current c_user/xs/datr into .env
+```
+
+`fb:refresh` is headless and safe to run on a schedule (e.g. before each
+scrape): it reloads Facebook in the persistent profile so the server rotates a
+fresh `xs`, then copies the live cookies into `.env`. It exits non-zero if the
+session has truly died, so the dead-session alert still fires — at which point
+re-run `fb:login` once. The profile lives in `data/fb-profile` (gitignored) and
+is separate from your everyday browser.
+
 ### 2. Watchlist
 
 Edit `watchlist.json` — full URLs or bare IDs/usernames. Remove the `EXAMPLE_`
