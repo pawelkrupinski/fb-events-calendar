@@ -2,7 +2,6 @@ import { pathToFileURL } from "node:url";
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { config } from "../config.js";
-import { fbCookies } from "../config.js";
 import {
   migrate,
   upsertEvents,
@@ -25,8 +24,10 @@ import {
   type ScrapeRunKind,
 } from "../db.js";
 import type { AppEvent, Source } from "../models.js";
-import { openSession, scrapeSource, sourcePause, isLoggedIn } from "./facebook.js";
-import { ensureFreshSession } from "./fb-session.js";
+import { FbClient, FbSessionError } from "./fb-client.js";
+
+// Re-exported for callers that catch a dead-session crawl (e.g. cron's retry).
+export { FbSessionError };
 
 /**
  * How many sources to scrape at once. Each runs on its own page within the one
@@ -36,16 +37,16 @@ import { ensureFreshSession } from "./fb-session.js";
 const SCRAPE_CONCURRENCY = 1;
 
 /**
- * Thrown when the scrape can't proceed because the Facebook session is logged
- * out (an expired FB_XS is the usual cause). A distinct type so the cron loop
- * can tell this apart from ordinary scrape errors and alert + retry on it.
+ * The shared, reusable Facebook client that does the actual crawling — opening
+ * the logged-in session, visiting each source, and notifying us of new events.
+ * This module wires it to the DB (persistence, dedupe, tags, run stats); cron.ts
+ * drives its {@link FbClient.start} scheduler. One instance so its in-flight
+ * guard is the single source of truth for "is a crawl running".
  */
-export class FbSessionError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "FbSessionError";
-  }
-}
+export const fbClient = new FbClient({
+  frequency: config.CRON_SCHEDULE,
+  concurrency: SCRAPE_CONCURRENCY,
+});
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -135,38 +136,28 @@ class BatchSink<T> {
 }
 
 /**
- * Scrape the given sources and upsert their events. Returns events upserted.
- * Opens ONE shared browser session for the whole batch (cheaper + keeps the
- * logged-in session warm) and drives it with {@link SCRAPE_CONCURRENCY} workers
- * pulling from a shared queue — each worker owns its own page.
+ * Crawl the given sources via {@link fbClient} and upsert their events. Returns
+ * events upserted.
  *
- * Persistence streams continuously: each worker pushes parsed events and
- * past-event ids into shared {@link BatchSink}s the moment it produces them, and
- * a background loop persists every batch — so progress is never lost if the run
- * is interrupted or Facebook starts throttling mid-batch, down to ids/events
- * found before a source aborts mid-loop. DB writes are synchronous node:sqlite
- * calls, so concurrent workers can't
- * interleave a transaction. Once two sources come back throttled (events listed
- * but none parseable), we stop pulling new work — in-flight sources finish, but
- * no new ones start — rather than keep hammering Facebook; the next cron run
- * picks up where this one left off.
+ * The client opens ONE shared browser session and drives the crawl (concurrency,
+ * throttle back-off, pacing, logged-out check); this function supplies the
+ * DB-backed wiring through the client's listener:
+ *
+ * Persistence streams continuously: the listener pushes parsed events and
+ * past-event ids into {@link BatchSink}s the moment the client reports them, and
+ * a background loop persists every batch — so progress is never lost if the
+ * crawl is interrupted or Facebook starts throttling mid-batch, down to
+ * ids/events found before a source aborts mid-loop. DB writes are synchronous
+ * node:sqlite calls, so concurrent workers can't interleave a transaction.
  */
 async function scrapeAndStore(
   sources: Source[],
   runId?: number,
 ): Promise<number> {
   const nowTs = Math.floor(Date.now() / 1000);
-  // Visit stalest sources first so coverage stays fair when a run is cut short
+  // Visit stalest sources first so coverage stays fair when a crawl is cut short
   // by throttling — the groups skipped last time are the ones scraped next.
-  sources = sourcesByStaleness(sources);
-  // Skip re-fetching events we already have, plus ones we previously fetched
-  // and found already over — both are wasted detail-page loads (cheap repeat /
-  // cron runs).
-  const known = new Set([...knownEventIds(), ...knownPastEventIds()]);
-  let total = 0;
-  let throttledCount = 0;
-  let aborted = false;
-  let next = 0; // index of the next source to claim (shared across workers)
+  const channels = sourcesByStaleness(sources);
   const eventSink = new BatchSink<AppEvent>("events", (batch) => {
     // Snapshot what this run fetched for the stats page, then persist.
     if (runId !== undefined) addRunEvents(runId, batch);
@@ -175,78 +166,32 @@ async function scrapeAndStore(
   const pastSink = new BatchSink<string>("past", (batch) =>
     recordPastEvents(batch, nowTs),
   );
-
-  // Pull a freshly-rotated session out of the dedicated browser profile (if
-  // logged in) and into .env + this process before opening the scrape session,
-  // so an expired/rotated xs is recovered automatically. Best-effort and
-  // throttled — see ensureFreshSession; if it can't help, the logged-out check
-  // below still catches a dead session.
-  await ensureFreshSession();
-
-  const session = await openSession();
-
-  // Fail fast if auth cookies are configured but the session is logged out (an
-  // expired FB_XS is the usual culprit) — otherwise every source quietly comes
-  // back empty and looks like the groups have no events.
-  if (fbCookies() && !(await isLoggedIn(session.context))) {
-    await session.close();
-    throw new FbSessionError(
-      "Facebook session is not logged in — FB_XS has likely expired. Refresh " +
-        "FB_C_USER/FB_XS (and optionally FB_DATR/FB_SB/FB_FR) in .env from a " +
-        "browser where you're logged in, then re-run.",
-    );
-  }
-
-  // One worker: claim the next source, scrape + persist it, repeat until the
-  // queue is drained or we've decided to stop. `next++`/counter mutations are
-  // synchronous, so single-threaded JS makes them race-free between awaits.
-  const worker = async (): Promise<void> => {
-    while (!aborted) {
-      const i = next++;
-      if (i >= sources.length) return;
-      const { url, type } = sources[i];
-
-      const res = await scrapeSource(
-        session.context,
-        url,
-        type,
-        nowTs,
-        known,
-        (id) => pastSink.push(id),
-        (ev) => eventSink.push(ev),
-      );
-      console.log(`  • [${type}] ${url} → ${res.events.length} event(s)`);
-      for (const e of res.errors) console.warn(`      ! ${e}`);
-
-      // Stamp this source as just-scraped so the next run orders it last. A
-      // fresh per-source timestamp (not nowTs) keeps ordering fair within a run
-      // too: sources finished earlier read as staler than ones finished later.
-      markSourceScraped(url, Math.floor(Date.now() / 1000));
-
-      // Events and past-event ids were already streamed to their sinks as they
-      // were parsed, mid-scrape — nothing more to persist here.
-
-      if (res.throttled && ++throttledCount >= 2 && !aborted) {
-        aborted = true;
-        console.warn(
-          "⚠ Facebook appears to be throttling (2 sources returned no " +
-            "parseable events). Stopping early; the next run will continue.",
-        );
-      }
-      // Pace requests; skip the pause if we're stopping or out of work.
-      if (!aborted && next < sources.length) await sourcePause();
-    }
-  };
+  let total = 0;
 
   try {
-    const workers = Math.min(SCRAPE_CONCURRENCY, sources.length);
-    await Promise.all(Array.from({ length: workers }, () => worker()));
+    await fbClient.crawlOnce({
+      channels,
+      nowTs,
+      // Skip re-fetching events we already have, plus ones we previously fetched
+      // and found already over — both are wasted detail-page loads.
+      knownIds: () => new Set([...knownEventIds(), ...knownPastEventIds()]),
+      listener: {
+        // Events and past-event ids are streamed to their sinks the instant the
+        // client parses them, mid-crawl.
+        onEvent: (ev) => eventSink.push(ev),
+        onPast: (id) => pastSink.push(id),
+        // Stamp each source as just-scraped so the next crawl orders it last. A
+        // fresh per-source timestamp keeps ordering fair within a crawl too:
+        // sources finished earlier read as staler than ones finished later.
+        onSourceComplete: (res) =>
+          markSourceScraped(res.source, Math.floor(Date.now() / 1000)),
+      },
+    });
   } finally {
     // Stop the persisters and flush their final partial batches. The event
     // sink's running total is this function's return value.
     total = await eventSink.close();
     await pastSink.close();
-    await session.close();
     // Now that every scraped event is persisted, materialize each source's
     // default tags onto its events (union; new events inherit the group's tags).
     let tagged = 0;

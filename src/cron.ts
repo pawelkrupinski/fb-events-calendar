@@ -1,9 +1,10 @@
-import cron, { type ScheduledTask } from "node-cron";
+import { type ScheduledTask } from "node-cron";
 import { config } from "./config.js";
 import {
   runScrape,
   syncWatchlist,
   scrapeSourcesOnce,
+  fbClient,
   FbSessionError,
 } from "./scraper/run.js";
 import { sendAlert } from "./notify.js";
@@ -183,20 +184,16 @@ async function drainFetchQueue(): Promise<void> {
 }
 
 /**
- * Start the in-process scheduler if CRON_ENABLED. Returns the task handle
- * (or null when disabled / schedule invalid) so the server can stop it.
+ * Start the in-process scheduler if CRON_ENABLED. The recurring crawl is driven
+ * by {@link fbClient} (it owns the frequency, set from config.CRON_SCHEDULE);
+ * each tick runs our full scrape with the dead-session retry + alerting. Returns
+ * the task handle (or null when disabled / schedule invalid) so the server can
+ * stop it.
  */
 export function startCron(): ScheduledTask | null {
   if (!config.CRON_ENABLED) {
     console.log("[cron] disabled (CRON_ENABLED=false)");
     return null;
   }
-  if (!cron.validate(config.CRON_SCHEDULE)) {
-    console.error(`[cron] invalid schedule "${config.CRON_SCHEDULE}"; disabled`);
-    return null;
-  }
-  console.log(`[cron] scheduled "${config.CRON_SCHEDULE}"`);
-  return cron.schedule(config.CRON_SCHEDULE, () => {
-    void tick();
-  });
+  return fbClient.start(() => tick());
 }
