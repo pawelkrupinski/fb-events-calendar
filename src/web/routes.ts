@@ -4,7 +4,7 @@ import { getCalendarEvents, getSources, getTags, getCities } from "./events-api.
 import {
   BadRequest,
   adminListSources,
-  saveSource,
+  saveSourceResolvingName,
   removeSource,
   applyTags,
   clearTag,
@@ -97,9 +97,10 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.get("/api/admin/sources", async () => adminListSources());
 
-  // Create or edit a source (idempotent upsert keyed by URL).
+  // Create or edit a source (idempotent upsert keyed by URL). On a new add with
+  // no label, resolves the group's real Facebook name to use as the label.
   app.post("/api/admin/sources", async (req, reply) =>
-    guard(reply, () => saveSource(req.body, now())),
+    guardAsync(reply, () => saveSourceResolvingName(req.body, now())),
   );
 
   // Delete a source (body: { url, withEvents? }).

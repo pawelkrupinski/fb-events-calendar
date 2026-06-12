@@ -122,6 +122,54 @@ export async function isLoggedIn(context: BrowserContext): Promise<boolean> {
   }
 }
 
+/** Strip Facebook's title chrome down to the bare group/page/profile name. */
+function cleanSourceName(raw: string): string | null {
+  if (!raw) return null;
+  let s = raw.trim();
+  s = s.replace(/^\(\d+\+?\)\s*/, ""); // unread-count prefix, e.g. "(20+) "
+  s = s.replace(/\s*[|\-–—]\s*Facebook\s*$/i, ""); // " | Facebook" / " - Facebook"
+  s = s.replace(/\s*\|\s*Grupy.*$/i, ""); // " | Grupy na Facebooku"
+  s = s.trim();
+  if (!s || /^facebook$/i.test(s) || /log in|zaloguj/i.test(s)) return null;
+  return s.slice(0, 120);
+}
+
+/**
+ * Resolve the human name of a group/page/profile from its URL by loading the
+ * page in the logged-in session and reading its og:title (falling back to the
+ * document title). Best-effort: returns null on any failure or a generic title,
+ * so the caller can fall back to a URL-derived label. Opens and closes its own
+ * short-lived session, so it's safe to call independently of a scrape run.
+ */
+export async function resolveSourceName(url: string): Promise<string | null> {
+  const session = await openSession();
+  try {
+    const page = await session.context.newPage();
+    try {
+      // og:title sits in <head>, so read it as soon as navigation commits — some
+      // group pages never reach a quiet "load", which would otherwise time out.
+      await page
+        .goto(url, { waitUntil: "commit", timeout: 25000 })
+        .catch(() => {}); // tolerate a slow/never-finishing load; read what rendered
+      await page.waitForTimeout(2500);
+      const { og, title } = await page
+        .evaluate(() => ({
+          og:
+            document
+              .querySelector('meta[property="og:title"]')
+              ?.getAttribute("content") || "",
+          title: document.title || "",
+        }))
+        .catch(() => ({ og: "", title: "" }));
+      return cleanSourceName(og) || cleanSourceName(title);
+    } finally {
+      await page.close();
+    }
+  } finally {
+    await session.close();
+  }
+}
+
 // ── Result type ─────────────────────────────────────────────────────────────
 
 export interface SourceResult {

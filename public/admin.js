@@ -408,6 +408,7 @@ document.addEventListener("DOMContentLoaded", () => {
       .filter(Boolean);
     if (!url) return;
     try {
+      setStatus(label ? "Dodaję źródło…" : "Dodaję źródło i pobieram nazwę z Facebooka…");
       await api("POST", "/api/admin/sources", {
         url,
         type,

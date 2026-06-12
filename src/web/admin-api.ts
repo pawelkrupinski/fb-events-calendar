@@ -12,6 +12,7 @@ import {
 } from "../db.js";
 import type { Source, SourceType } from "../models.js";
 import { deriveLabel } from "./events-api.js";
+import { resolveSourceName } from "../scraper/facebook.js";
 
 /** A source as the admin UI sees it: the stored row plus derived display bits. */
 export interface AdminSource {
@@ -118,6 +119,34 @@ export function saveSource(input: unknown, nowTs: number): AdminSource {
     nowTs,
   );
   return toAdmin(saved, eventCountsBySource());
+}
+
+/**
+ * Like {@link saveSource}, but for a brand-new source with no user-supplied
+ * label it first resolves the real Facebook name (loading the page once) and
+ * stores that as the label — so a numeric `/groups/<id>/` link shows the group's
+ * actual name instead of "Group 123456". Best-effort: if resolution fails the
+ * label is left to derive from the URL as before. Edits and labelled adds skip
+ * the lookup. Kept separate from the sync {@link saveSource} so its validation
+ * stays synchronous for callers/tests.
+ */
+export async function saveSourceResolvingName(
+  input: unknown,
+  nowTs: number,
+): Promise<AdminSource> {
+  const parsed = upsertSchema.safeParse(input);
+  if (!parsed.success) {
+    throw new BadRequest(parsed.error.issues[0]?.message ?? "Invalid input.");
+  }
+  const data = parsed.data;
+  const normUrl = normalizeUrl(data.url);
+  const isNew = !getSource(normUrl);
+  const hasLabel = data.label != null && data.label.trim() !== "";
+  if (isNew && !hasLabel) {
+    const name = await resolveSourceName(normUrl).catch(() => null);
+    if (name) data.label = name;
+  }
+  return saveSource(data, nowTs);
 }
 
 const deleteSchema = z.object({
