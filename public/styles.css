@@ -470,6 +470,9 @@ html.dark .topbar-link {
 .run-kind.organizer-fetch {
   background: var(--organizer);
 }
+.run-kind.group-fetch {
+  background: var(--group);
+}
 .run-status {
   font-size: 0.82rem;
   font-weight: 600;

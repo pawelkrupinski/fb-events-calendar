@@ -227,8 +227,11 @@ async function recordedScrape(
   label: string | null,
   sources: Source[],
 ): Promise<number> {
-  // For an organizer fetch (one source) link the label to its profile URL.
-  const labelUrl = kind === "organizer-fetch" ? (sources[0]?.url ?? null) : null;
+  // For a single-source fetch (group or organizer) link the label to its URL.
+  const labelUrl =
+    kind === "organizer-fetch" || kind === "group-fetch"
+      ? (sources[0]?.url ?? null)
+      : null;
   const runId = startScrapeRun(kind, label, nowSec(), labelUrl);
   try {
     const n = await scrapeAndStore(sources, runId);
@@ -321,7 +324,10 @@ export async function scrapeSourcesOnce(
   migrate();
   if (sources.length === 0) return 0;
   console.log(`On-demand scrape of ${sources.length} source(s)…`);
-  const n = await recordedScrape("organizer-fetch", label ?? null, sources);
+  // Record the run under the source's type so the stats page distinguishes a
+  // single group fetch ("Grupa") from an organizer fetch ("Organizator").
+  const kind = sources[0].type === "group" ? "group-fetch" : "organizer-fetch";
+  const n = await recordedScrape(kind, label ?? null, sources);
   console.log(`✓ Upserted ${n} event(s). Total in DB: ${countEvents()}.`);
   return n;
 }

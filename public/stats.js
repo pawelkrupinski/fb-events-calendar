@@ -55,6 +55,7 @@ const KIND = {
   cron: { label: "Cykliczny", title: "wszystkie aktywne źródła" },
   sync: { label: "Synchronizacja", title: "nowe źródła" },
   "organizer-fetch": { label: "Organizator", title: "—" },
+  "group-fetch": { label: "Grupa", title: "—" },
 };
 
 function statusText(run) {

@@ -1294,7 +1294,7 @@ export function persistEventOrganizers(
 
 // ── Scrape run stats ─────────────────────────────────────────────────────────
 
-export type ScrapeRunKind = "cron" | "sync" | "organizer-fetch";
+export type ScrapeRunKind = "cron" | "sync" | "organizer-fetch" | "group-fetch";
 export type ScrapeRunStatus = "running" | "ok" | "error";
 
 /** A scrape run with its fetched-event count, for the stats page. */
