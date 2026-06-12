@@ -64,6 +64,14 @@ export function migrate(): void {
       scraped_at INTEGER NOT NULL
     );
 
+    -- Events already announced to the Telegram channel. Remembered so a later
+    -- crawl that re-discovers the same event doesn't post it again, and so the
+    -- publisher's FbClient can skip re-fetching their detail pages entirely.
+    CREATE TABLE IF NOT EXISTS published_events (
+      fbid         TEXT PRIMARY KEY,
+      published_at INTEGER NOT NULL
+    );
+
     -- Watchlist sources (groups/organizers), the editable source of truth that
     -- replaces watchlist.json. 'tags' is a JSON array of the group's default
     -- tags: applied to its events on scrape and via the admin "apply" action.
@@ -533,6 +541,30 @@ export function recordPastEvents(ids: string[], scrapedAt: number): number {
     throw err;
   }
   return inserted;
+}
+
+/** fbids already announced to the Telegram channel (see published_events). */
+export function knownPublishedEventIds(): Set<string> {
+  const d = getDb();
+  const rows = d
+    .prepare(`SELECT fbid FROM published_events`)
+    .all() as unknown as Array<{ fbid: string }>;
+  return new Set(rows.map((r) => r.fbid));
+}
+
+/**
+ * Mark `fbid` as published to Telegram. INSERT OR IGNORE, so re-marking is a
+ * no-op. Returns true if this was the first time (a row was inserted) — the
+ * caller uses that to avoid double-posting under concurrency.
+ */
+export function recordPublishedEvent(fbid: string, publishedAt: number): boolean {
+  const d = getDb();
+  const res = d
+    .prepare(
+      `INSERT OR IGNORE INTO published_events (fbid, published_at) VALUES (:fbid, :published_at)`,
+    )
+    .run({ fbid, published_at: publishedAt });
+  return Number(res.changes) > 0;
 }
 
 /**

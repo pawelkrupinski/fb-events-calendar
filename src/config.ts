@@ -41,6 +41,14 @@ const envSchema = z.object({
   SMTP_PASS: z.string().default(""),
   // Optional From: header; falls back to SMTP_USER when blank.
   SMTP_FROM: z.string().default(""),
+  // ── Telegram publishing ──────────────────────────────────────────────────
+  // Post newly-discovered events to a Telegram channel via a bot. Blank
+  // TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID disables publishing (events still
+  // scrape + store as usual). The token is the full "<id>:<secret>" string the
+  // BotFather hands you; the chat id is the channel's @username or numeric id
+  // (e.g. -1001234567890). The bot must be an admin of the channel.
+  TELEGRAM_BOT_TOKEN: z.string().default(""),
+  TELEGRAM_CHAT_ID: z.string().default(""),
 });
 
 const parsedEnv = envSchema.parse(process.env);
