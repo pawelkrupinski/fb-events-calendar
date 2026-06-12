@@ -593,6 +593,13 @@ export function recordPublishedLink(
   return Number(res.changes) > 0;
 }
 
+/** Release a published-link claim (used to roll back when a send fails). */
+export function deletePublishedLink(chatId: string, fbid: string): void {
+  getDb()
+    .prepare(`DELETE FROM published_links WHERE chat_id = :c AND fbid = :f`)
+    .run({ c: chatId, f: fbid });
+}
+
 // ── Publishers (Telegram channels) ───────────────────────────────────────────
 
 /** Every publisher, newest first. */

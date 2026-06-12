@@ -396,11 +396,41 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("source-search").addEventListener("input", renderSources);
 
+  // Live name fill: as you paste/type a Facebook URL, auto-pick the type and
+  // fetch the real group/page name into the Nazwa field (unless you typed one).
+  const urlEl = document.getElementById("add-url");
+  const labelEl = document.getElementById("add-label");
+  const typeEl = document.getElementById("add-type");
+  let resolveTimer = null;
+  let lastResolvedUrl = "";
+  urlEl.addEventListener("input", () => {
+    const u = urlEl.value.trim();
+    if (u) typeEl.value = /\/groups\//i.test(u) ? "group" : "organizer";
+    clearTimeout(resolveTimer);
+    if (!/facebook\.com\/.+/i.test(u) || u === lastResolvedUrl) return;
+    resolveTimer = setTimeout(async () => {
+      if (labelEl.value.trim()) return; // don't clobber a name you typed
+      lastResolvedUrl = u;
+      setStatus("Pobieram nazwę z Facebooka…");
+      try {
+        const r = await api("POST", "/api/admin/sources/resolve-name", { url: u });
+        if (r && r.name && !labelEl.value.trim()) {
+          labelEl.value = r.name;
+          setStatus("Nazwa pobrana ✓");
+        } else {
+          setStatus("");
+        }
+      } catch {
+        setStatus("");
+      }
+    }, 800);
+  });
+
   document.getElementById("add-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const url = document.getElementById("add-url").value.trim();
-    const type = document.getElementById("add-type").value;
-    const label = document.getElementById("add-label").value.trim();
+    const url = urlEl.value.trim();
+    const type = typeEl.value;
+    const label = labelEl.value.trim();
     const tags = document
       .getElementById("add-tags")
       .value.split(",")
@@ -408,7 +438,7 @@ document.addEventListener("DOMContentLoaded", () => {
       .filter(Boolean);
     if (!url) return;
     try {
-      setStatus(label ? "Dodaję źródło…" : "Dodaję źródło i pobieram nazwę z Facebooka…");
+      setStatus("Dodaję źródło…");
       await api("POST", "/api/admin/sources", {
         url,
         type,
@@ -416,8 +446,9 @@ document.addEventListener("DOMContentLoaded", () => {
         tags,
       });
       e.target.reset();
+      lastResolvedUrl = "";
       await loadSources();
-      setStatus("Dodano źródło ✓");
+      setStatus("Dodano źródło ✓ — pobieram jego wydarzenia w tle…");
     } catch (err) {
       setStatus(err.message, true);
     }

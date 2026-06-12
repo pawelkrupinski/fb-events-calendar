@@ -1,7 +1,7 @@
 import type { AppEvent, Publisher } from "./models.js";
 import {
-  isLinkPublished,
   recordPublishedLink,
+  deletePublishedLink,
   listPublishers,
   getPublisher,
   updatePublisher,
@@ -268,14 +268,22 @@ export class TelegramPublisher {
   }
 
   private async publish(ev: AppEvent): Promise<void> {
-    if (isLinkPublished(this.chatId, ev.fbid)) return; // already announced here
-    const used = await sendMessageFollowingMigration(
-      this.botToken,
-      this.chatId,
-      eventMessage(ev),
-    );
-    if (used !== this.chatId) this.migrateTo(used);
-    recordPublishedLink(this.chatId, ev.fbid, Math.floor(Date.now() / 1000));
+    const now = Math.floor(Date.now() / 1000);
+    const claimChat = this.chatId;
+    // Atomically claim (channel, event) BEFORE sending, so a concurrent crawl or
+    // backfill posting to the same channel can't also send it. If the claim
+    // already exists, someone has (or is) sending it — skip. Released on failure.
+    if (!recordPublishedLink(claimChat, ev.fbid, now)) return;
+    try {
+      const used = await sendMessageFollowingMigration(this.botToken, claimChat, eventMessage(ev));
+      if (used !== claimChat) {
+        this.migrateTo(used);
+        recordPublishedLink(used, ev.fbid, now); // also under the new id
+      }
+    } catch (err) {
+      deletePublishedLink(claimChat, ev.fbid); // release so a later run retries
+      throw err;
+    }
     this.posted++;
     console.log(`[telegram:${this.label}] posted "${ev.title}" (${this.posted} this run)`);
     await sleep(POST_GAP_MS);
@@ -384,26 +392,27 @@ export async function backfillPublisher(
       `[telegram:${pub.label}] backfilling ${events.length} future event(s)…`,
     );
     for (const ev of events) {
-      if (isLinkPublished(chatId, ev.fbid)) {
+      const now = Math.floor(Date.now() / 1000);
+      const claimChat = chatId;
+      // Claim before sending (see publish()) so a concurrent crawl/live-post to
+      // this same channel can't double-send during the backfill.
+      if (!recordPublishedLink(claimChat, ev.fbid, now)) {
         skipped++;
         continue;
       }
       try {
-        const used = await sendMessageFollowingMigration(
-          pub.botToken,
-          chatId,
-          eventMessage(ev),
-        );
-        if (used !== chatId) {
+        const used = await sendMessageFollowingMigration(pub.botToken, claimChat, eventMessage(ev));
+        if (used !== claimChat) {
           console.log(`[telegram:${pub.label}] channel migrated → ${used}`);
           chatId = used;
           updatePublisher(id, { chatId });
           reloadPublishers();
+          recordPublishedLink(used, ev.fbid, now); // also under the new id
         }
-        recordPublishedLink(chatId, ev.fbid, Math.floor(Date.now() / 1000));
         posted++;
         await sleep(POST_GAP_MS);
       } catch (err) {
+        deletePublishedLink(claimChat, ev.fbid); // release so a re-run retries
         failed++;
         console.error(`[telegram:${pub.label}] backfill failed for ${ev.fbid}:`, err);
       }

@@ -133,20 +133,35 @@ export function saveSource(input: unknown, nowTs: number): AdminSource {
 export async function saveSourceResolvingName(
   input: unknown,
   nowTs: number,
-): Promise<AdminSource> {
+): Promise<{ source: AdminSource; created: boolean }> {
   const parsed = upsertSchema.safeParse(input);
   if (!parsed.success) {
     throw new BadRequest(parsed.error.issues[0]?.message ?? "Invalid input.");
   }
   const data = parsed.data;
   const normUrl = normalizeUrl(data.url);
-  const isNew = !getSource(normUrl);
+  const created = !getSource(normUrl);
   const hasLabel = data.label != null && data.label.trim() !== "";
-  if (isNew && !hasLabel) {
+  if (created && !hasLabel) {
     const name = await resolveSourceName(normUrl).catch(() => null);
     if (name) data.label = name;
   }
-  return saveSource(data, nowTs);
+  return { source: saveSource(data, nowTs), created };
+}
+
+const resolveNameSchema = z.object({ url: z.string().min(1) });
+
+/**
+ * Resolve a source URL's real Facebook name without saving anything — backs the
+ * add form's live "fill the name as you paste the link" behavior. Returns null
+ * when it can't be resolved (the form then leaves the field for the user).
+ */
+export async function previewSourceName(input: unknown): Promise<{ name: string | null }> {
+  const parsed = resolveNameSchema.safeParse(input);
+  if (!parsed.success) throw new BadRequest("A URL is required.");
+  const url = normalizeUrl(parsed.data.url); // throws BadRequest for non-fb URLs
+  const name = await resolveSourceName(url).catch(() => null);
+  return { name };
 }
 
 const deleteSchema = z.object({

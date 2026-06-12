@@ -5,6 +5,7 @@ import {
   BadRequest,
   adminListSources,
   saveSourceResolvingName,
+  previewSourceName,
   removeSource,
   applyTags,
   clearTag,
@@ -35,8 +36,8 @@ import {
   togglePublisher,
   resendBackfill,
 } from "./publishers-api.js";
-import { getPublisher } from "../db.js";
-import { triggerSync, triggerScrape, isScraping } from "../cron.js";
+import { getPublisher, getSource } from "../db.js";
+import { triggerSync, triggerScrape, isScraping, enqueueFetch } from "../cron.js";
 
 interface EventsQuery {
   start?: string;
@@ -98,9 +99,31 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/admin/sources", async () => adminListSources());
 
   // Create or edit a source (idempotent upsert keyed by URL). On a new add with
-  // no label, resolves the group's real Facebook name to use as the label.
+  // no label, resolves the group's real Facebook name to use as the label, and
+  // immediately queues a one-off scrape so its events populate without waiting
+  // for the next sync.
   app.post("/api/admin/sources", async (req, reply) =>
-    guardAsync(reply, () => saveSourceResolvingName(req.body, now())),
+    guardAsync(reply, async () => {
+      const { source, created } = await saveSourceResolvingName(req.body, now());
+      if (created) {
+        const src = getSource(source.url);
+        if (src)
+          enqueueFetch({
+            id: src.url,
+            label: source.displayLabel,
+            url: src.url,
+            source: src,
+            enqueuedAt: now(),
+          });
+      }
+      return source;
+    }),
+  );
+
+  // Resolve a URL's real Facebook name without saving — for the add form's live
+  // name fill (body: { url }).
+  app.post("/api/admin/sources/resolve-name", async (req, reply) =>
+    guardAsync(reply, () => previewSourceName(req.body)),
   );
 
   // Delete a source (body: { url, withEvents? }).

@@ -12,6 +12,7 @@ process.env.TELEGRAM_POST_GAP_MS = "0"; // don't pace posts in tests
 const {
   migrate,
   isLinkPublished,
+  recordPublishedLink,
   closeDb,
   getDb,
   upsertSource,
@@ -152,6 +153,16 @@ describe("TelegramPublisher.onEvent", () => {
     await pub.flush();
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips an event already claimed by a concurrent backfill/crawl (no double-send)", async () => {
+    const fetchMock = okFetch();
+    // A concurrent sender already claimed this (channel, event).
+    recordPublishedLink("@chan", "9001", Math.floor(Date.now() / 1000));
+    const pub = new TelegramPublisher({ botToken: "t", chatId: "@chan", groups: [GROUP_A] });
+    pub.onEvent(ev({ fbid: "9001", source: GROUP_A }));
+    await pub.flush();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("leaves the event unrecorded (so it retries) when the send fails", async () => {
