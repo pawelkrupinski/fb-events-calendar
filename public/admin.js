@@ -396,34 +396,39 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("source-search").addEventListener("input", renderSources);
 
-  // Live name fill: as you paste/type a Facebook URL, auto-pick the type and
-  // fetch the real group/page name into the Nazwa field (unless you typed one).
+  // Live name fill: every time the Facebook URL changes, auto-pick the type and
+  // re-fetch the real group/page name into the Nazwa field — unless you've typed
+  // a name yourself, in which case we leave it alone.
   const urlEl = document.getElementById("add-url");
   const labelEl = document.getElementById("add-label");
   const typeEl = document.getElementById("add-type");
   let resolveTimer = null;
   let lastResolvedUrl = "";
+  let labelManual = false; // true once you edit the name field by hand
+
+  labelEl.addEventListener("input", () => {
+    labelManual = labelEl.value.trim() !== "";
+  });
+
   urlEl.addEventListener("input", () => {
     const u = urlEl.value.trim();
     if (u) typeEl.value = /\/groups\//i.test(u) ? "group" : "organizer";
     clearTimeout(resolveTimer);
-    if (!/facebook\.com\/.+/i.test(u) || u === lastResolvedUrl) return;
+    if (!/facebook\.com\/.+/i.test(u) || u === lastResolvedUrl || labelManual) return;
     resolveTimer = setTimeout(async () => {
-      if (labelEl.value.trim()) return; // don't clobber a name you typed
       lastResolvedUrl = u;
       setStatus("Pobieram nazwę z Facebooka…");
       try {
         const r = await api("POST", "/api/admin/sources/resolve-name", { url: u });
-        if (r && r.name && !labelEl.value.trim()) {
-          labelEl.value = r.name;
-          setStatus("Nazwa pobrana ✓");
-        } else {
-          setStatus("");
-        }
+        // Apply only if the URL hasn't changed again and you haven't taken over
+        // the field meanwhile. Clear a stale auto-filled name when none resolves.
+        if (urlEl.value.trim() !== u || labelManual) return;
+        labelEl.value = r && r.name ? r.name : "";
+        setStatus(r && r.name ? "Nazwa pobrana ✓" : "");
       } catch {
         setStatus("");
       }
-    }, 800);
+    }, 700);
   });
 
   document.getElementById("add-form").addEventListener("submit", async (e) => {
@@ -447,6 +452,7 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       e.target.reset();
       lastResolvedUrl = "";
+      labelManual = false;
       await loadSources();
       setStatus("Dodano źródło ✓ — pobieram jego wydarzenia w tle…");
     } catch (err) {
