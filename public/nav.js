@@ -21,6 +21,12 @@
       title: "Grupy i tagi",
     },
     {
+      id: "publishers",
+      href: "/publishers.html",
+      label: "📣 Kanały",
+      title: "Kanały Telegram",
+    },
+    {
       id: "stats",
       href: "/stats.html",
       label: "📊 Statystyki",

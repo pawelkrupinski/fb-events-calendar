@@ -58,6 +58,65 @@ export interface Source {
   lastScrapedAt: number;
 }
 
+/**
+ * A Telegram publisher: a channel that receives new event links from a chosen
+ * set of watched sources, posted via its own bot. Managed from the publishers
+ * screen and stored in the `publishers` table.
+ */
+export interface Publisher {
+  /** Stable id; also the slug of its calendar subpage (/c/:id). */
+  id: string;
+  /** Display label (defaults to the channel title). */
+  label: string;
+  /** Bot token "<id>:<secret>". */
+  botToken: string;
+  /** Target channel: @username or numeric id (e.g. -1001234567890). */
+  chatId: string;
+  /** Bot @username, cached from getMe for display. */
+  botUsername: string | null;
+  /** Watched source urls (groups and/or organizers) this channel publishes. */
+  sources: string[];
+  /** Whether new events are posted (and the channel is listed as live). */
+  active: boolean;
+  createdAt: number;
+  /** When the initial backfill of existing future events finished (null = not yet). */
+  backfilledAt: number | null;
+}
+
+/** Raw `publishers` column shape. */
+export interface PublisherRow {
+  id: string;
+  label: string;
+  bot_token: string;
+  chat_id: string;
+  bot_username: string | null;
+  sources: string; // JSON array
+  active: number; // 0 | 1
+  created_at: number;
+  backfilled_at: number | null;
+}
+
+export function publisherFromRow(r: PublisherRow): Publisher {
+  let sources: string[] = [];
+  try {
+    const parsed = JSON.parse(r.sources);
+    if (Array.isArray(parsed)) sources = parsed.filter((s) => typeof s === "string");
+  } catch {
+    /* malformed sources JSON — treat as none */
+  }
+  return {
+    id: r.id,
+    label: r.label,
+    botToken: r.bot_token,
+    chatId: r.chat_id,
+    botUsername: r.bot_username,
+    sources,
+    active: r.active !== 0,
+    createdAt: r.created_at,
+    backfilledAt: r.backfilled_at,
+  };
+}
+
 /** Raw `sources` column shape. */
 export interface SourceRow {
   url: string;

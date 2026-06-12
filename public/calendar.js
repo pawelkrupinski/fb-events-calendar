@@ -146,6 +146,30 @@ let searchQuery = "";
 /** source URL → friendly label, for the event body. */
 const labelBySource = new Map();
 
+/**
+ * When served at /c/:id this calendar is a single publisher's subpage: the
+ * server returns only that channel's events, so the group filter is irrelevant
+ * and hidden, and the page title becomes the channel's name.
+ */
+const PUBLISHER_ID = (location.pathname.match(/^\/c\/([^/?#]+)/) || [])[1] || null;
+
+async function applyPublisherMode() {
+  // Hide the per-group filter — the feed is already scoped to this publisher.
+  const filters = document.getElementById("filters");
+  if (filters) filters.classList.add("hidden");
+  try {
+    const res = await fetch("/api/publishers");
+    if (!res.ok) return;
+    const pub = (await res.json()).find((p) => p.id === PUBLISHER_ID);
+    if (!pub) return;
+    document.title = `${pub.label} — kanał`;
+    const h1 = document.querySelector("header.topbar h1");
+    if (h1) h1.textContent = `📣 ${pub.label}`;
+  } catch {
+    /* leave defaults */
+  }
+}
+
 function loadDisabled() {
   try {
     return JSON.parse(localStorage.getItem(LS_KEY) || "[]");
@@ -561,7 +585,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const q = searchQuery.trim().toLowerCase();
     const visible = loadedEvents.filter(
       (ev) =>
-        !disabled.has(ev.extendedProps.source) &&
+        (PUBLISHER_ID || !disabled.has(ev.extendedProps.source)) &&
         matchesTags(ev) &&
         matchesCity(ev) &&
         !(hideLong && isLongEvent(ev)) &&
@@ -579,9 +603,10 @@ document.addEventListener("DOMContentLoaded", () => {
     // Pad the end by a day — the range end is the start of the last visible day.
     const endPad = new Date(end.getTime() + 24 * 60 * 60 * 1000);
     try {
-      const url = `/api/events?start=${encodeURIComponent(
+      let url = `/api/events?start=${encodeURIComponent(
         start.toISOString(),
       )}&end=${encodeURIComponent(endPad.toISOString())}`;
+      if (PUBLISHER_ID) url += `&publisher=${encodeURIComponent(PUBLISHER_ID)}`;
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       loadedEvents = await res.json();
@@ -633,7 +658,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Initial draw, then refetch whenever the group/tag/city selection changes.
   refresh();
-  buildFilters(() => refresh());
+  // The group filter is only meaningful on the all-events calendar; a
+  // publisher subpage is already scoped server-side, so hide it there.
+  if (PUBLISHER_ID) applyPublisherMode();
+  else buildFilters(() => refresh());
   buildTagFilters(() => refresh());
   buildCityFilters(() => refresh());
 

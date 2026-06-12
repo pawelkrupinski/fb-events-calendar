@@ -24,11 +24,24 @@ import {
   recentlyFetchedEvents,
 } from "./organizers-api.js";
 import { getRecentRuns, getRunEvents } from "./stats-api.js";
+import {
+  adminListPublishers,
+  verifyBot,
+  discoverChannels,
+  verifyChat,
+  createPublisher,
+  removePublisher,
+  togglePublisher,
+  resendBackfill,
+} from "./publishers-api.js";
+import { getPublisher } from "../db.js";
 import { triggerSync, triggerScrape, isScraping } from "../cron.js";
 
 interface EventsQuery {
   start?: string;
   end?: string;
+  /** When set, restrict the feed to this publisher's sources (its subpage). */
+  publisher?: string;
 }
 
 /** Run an admin mutation, mapping BadRequest to a 400 with a JSON message. */
@@ -44,11 +57,27 @@ function guard<T>(reply: FastifyReply, fn: () => T): T | { error: string } {
   }
 }
 
+/** Async variant of {@link guard} for handlers that hit the network (Telegram). */
+async function guardAsync<T>(
+  reply: FastifyReply,
+  fn: () => Promise<T>,
+): Promise<T | { error: string }> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof BadRequest) {
+      reply.code(400);
+      return { error: err.message };
+    }
+    throw err;
+  }
+}
+
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
-  // FullCalendar event feed for the visible range.
+  // FullCalendar event feed for the visible range (optionally one publisher's).
   app.get<{ Querystring: EventsQuery }>("/api/events", async (req) => {
-    const { start, end } = req.query;
-    return getCalendarEvents(start, end);
+    const { start, end, publisher } = req.query;
+    return getCalendarEvents(start, end, publisher);
   });
 
   // Sources (groups/organizers) with labels + counts, for the group filter.
@@ -170,4 +199,56 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     "/api/stats/run-events",
     async (req, reply) => guard(reply, () => getRunEvents(req.query)),
   );
+
+  // ── Publishers (Telegram channels) ───────────────────────────────────────────
+
+  // All configured publishers, for the publishers screen.
+  app.get("/api/publishers", async () => adminListPublishers());
+
+  // Validate a bot token (body: { botToken }) → { username }.
+  app.post("/api/publishers/verify-bot", async (req, reply) =>
+    guardAsync(reply, () => verifyBot(req.body)),
+  );
+
+  // Channels the bot has recently seen (body: { botToken }) → { channels }.
+  app.post("/api/publishers/discover-channels", async (req, reply) =>
+    guardAsync(reply, () => discoverChannels(req.body)),
+  );
+
+  // Verify the bot can reach a channel (body: { botToken, chatId }) → { chat }.
+  app.post("/api/publishers/verify-chat", async (req, reply) =>
+    guardAsync(reply, () => verifyChat(req.body)),
+  );
+
+  // Create a publisher (body: { label?, botToken, chatId, sources[] }) and kick
+  // off its initial backfill of existing future events.
+  app.post("/api/publishers", async (req, reply) =>
+    guardAsync(reply, () => createPublisher(req.body, now())),
+  );
+
+  // Delete a publisher (body: { id }).
+  app.delete("/api/publishers", async (req, reply) =>
+    guard(reply, () => removePublisher(req.body)),
+  );
+
+  // Pause / resume a publisher (body: { id, active }).
+  app.post("/api/publishers/toggle", async (req, reply) =>
+    guard(reply, () => togglePublisher(req.body)),
+  );
+
+  // Re-run a publisher's backfill (body: { id }).
+  app.post("/api/publishers/backfill", async (req, reply) =>
+    guard(reply, () => resendBackfill(req.body)),
+  );
+
+  // A publisher's own calendar subpage. Serves the calendar shell; calendar.js
+  // reads the id from the path and loads only this publisher's events. Unknown
+  // ids 404 so stale links don't render an empty calendar silently.
+  app.get<{ Params: { id: string } }>("/c/:id", async (req, reply) => {
+    if (!getPublisher(req.params.id)) {
+      reply.code(404);
+      return reply.type("text/html").send("<h1>404 — no such channel</h1>");
+    }
+    return reply.sendFile("index.html");
+  });
 }

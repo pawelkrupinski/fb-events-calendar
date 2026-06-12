@@ -7,9 +7,12 @@ import {
   type AppEvent,
   type EventRow,
   type Organizer,
+  type Publisher,
+  type PublisherRow,
   type Source,
   type SourceRow,
   fromRow,
+  publisherFromRow,
   sourceFromRow,
   toRow,
 } from "./models.js";
@@ -73,6 +76,22 @@ export function migrate(): void {
       fbid         TEXT NOT NULL,
       published_at INTEGER NOT NULL,
       PRIMARY KEY (chat_id, fbid)
+    );
+
+    -- Telegram publishers: each posts new event links from a chosen set of
+    -- watched sources to one channel via its own bot. 'sources' is a JSON array
+    -- of source urls; 'backfilled_at' marks when the initial send of existing
+    -- future events finished (null = still pending / running).
+    CREATE TABLE IF NOT EXISTS publishers (
+      id            TEXT PRIMARY KEY,
+      label         TEXT NOT NULL,
+      bot_token     TEXT NOT NULL,
+      chat_id       TEXT NOT NULL,
+      bot_username  TEXT,
+      sources       TEXT NOT NULL DEFAULT '[]',
+      active        INTEGER NOT NULL DEFAULT 1,
+      created_at    INTEGER NOT NULL,
+      backfilled_at INTEGER
     );
 
     -- Watchlist sources (groups/organizers), the editable source of truth that
@@ -572,6 +591,102 @@ export function recordPublishedLink(
     )
     .run({ c: chatId, f: fbid, t: publishedAt });
   return Number(res.changes) > 0;
+}
+
+// ── Publishers (Telegram channels) ───────────────────────────────────────────
+
+/** Every publisher, newest first. */
+export function listPublishers(): Publisher[] {
+  const rows = getDb()
+    .prepare(`SELECT * FROM publishers ORDER BY created_at DESC`)
+    .all() as unknown as PublisherRow[];
+  return rows.map(publisherFromRow);
+}
+
+export function getPublisher(id: string): Publisher | null {
+  const row = getDb()
+    .prepare(`SELECT * FROM publishers WHERE id = :id`)
+    .get({ id }) as unknown as PublisherRow | undefined;
+  return row ? publisherFromRow(row) : null;
+}
+
+/** Insert a new publisher (backfill pending). Returns the stored row. */
+export function insertPublisher(
+  p: Omit<Publisher, "backfilledAt">,
+): Publisher {
+  getDb()
+    .prepare(
+      `INSERT INTO publishers
+         (id, label, bot_token, chat_id, bot_username, sources, active, created_at)
+       VALUES (:id, :label, :bot_token, :chat_id, :bot_username, :sources, :active, :created_at)`,
+    )
+    .run({
+      id: p.id,
+      label: p.label,
+      bot_token: p.botToken,
+      chat_id: p.chatId,
+      bot_username: p.botUsername,
+      sources: JSON.stringify(p.sources),
+      active: p.active ? 1 : 0,
+      created_at: p.createdAt,
+    });
+  return getPublisher(p.id)!;
+}
+
+/** Patch a publisher's mutable fields. Returns the updated row (or null). */
+export function updatePublisher(
+  id: string,
+  patch: Partial<Pick<Publisher, "label" | "sources" | "active" | "backfilledAt">>,
+): Publisher | null {
+  const existing = getPublisher(id);
+  if (!existing) return null;
+  const next = { ...existing, ...patch };
+  getDb()
+    .prepare(
+      `UPDATE publishers SET label = :label, sources = :sources,
+         active = :active, backfilled_at = :backfilled_at WHERE id = :id`,
+    )
+    .run({
+      id,
+      label: next.label,
+      sources: JSON.stringify(next.sources),
+      active: next.active ? 1 : 0,
+      backfilled_at: next.backfilledAt,
+    });
+  return getPublisher(id);
+}
+
+/** Delete a publisher. Returns whether a row existed. Its published_links stay
+ *  so re-creating a channel for the same chat won't re-spam already-posted events. */
+export function deletePublisher(id: string): boolean {
+  const res = getDb().prepare(`DELETE FROM publishers WHERE id = :id`).run({ id });
+  return Number(res.changes) > 0;
+}
+
+/**
+ * Upcoming events (not yet ended) whose `source` is one of `sources`, soonest
+ * first — the set a publisher backfills and shows on its calendar subpage.
+ */
+export function upcomingEventsForSources(
+  sources: string[],
+  nowTs: number,
+): AppEvent[] {
+  if (sources.length === 0) return [];
+  const d = getDb();
+  const placeholders = sources.map((_, i) => `:s${i}`).join(", ");
+  const params: Record<string, string | number> = { now: nowTs };
+  sources.forEach((s, i) => (params[`s${i}`] = s));
+  const rows = d
+    .prepare(
+      `SELECT * FROM events
+       WHERE source IN (${placeholders})
+         AND COALESCE(end_ts, start_ts) >= :now
+       ORDER BY start_ts ASC`,
+    )
+    .all(params) as unknown as EventRow[];
+  const events = rows.map(fromRow);
+  attachTags(events);
+  return events;
 }
 
 /**

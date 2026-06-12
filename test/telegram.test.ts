@@ -7,10 +7,33 @@ import type { AppEvent } from "../src/models.js";
 // Throwaway DB, set before importing modules that read config.
 const tmp = mkdtempSync(join(tmpdir(), "fbcal-telegram-"));
 process.env.DB_PATH = join(tmp, "test.db");
+process.env.TELEGRAM_POST_GAP_MS = "0"; // don't pace posts in tests
 
-const { migrate, isLinkPublished, closeDb, getDb } = await import("../src/db.js");
-const { TelegramPublisher, publishNewEvent, setPublishers, flushPublishers } =
-  await import("../src/telegram.js");
+const {
+  migrate,
+  isLinkPublished,
+  closeDb,
+  getDb,
+  upsertSource,
+  upsertEvents,
+  insertPublisher,
+  getPublisher,
+  listPublishers,
+  updatePublisher,
+  deletePublisher,
+  upcomingEventsForSources,
+} = await import("../src/db.js");
+const {
+  TelegramPublisher,
+  publishNewEvent,
+  setPublishers,
+  flushPublishers,
+  backfillPublisher,
+} = await import("../src/telegram.js");
+const { createPublisher, verifyBot, adminListPublishers } = await import(
+  "../src/web/publishers-api.js"
+);
+const { BadRequest } = await import("../src/web/admin-api.js");
 
 const GROUP_A = "https://www.facebook.com/groups/aaa/";
 const ORG_B = "https://www.facebook.com/org_bbb/";
@@ -46,6 +69,14 @@ const okFetch = () =>
     .spyOn(globalThis, "fetch")
     .mockImplementation(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
 
+// Route Bot API calls by method (last path segment) to canned responses.
+const mockBot = (byMethod: Record<string, unknown>) =>
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+    const method = String(url).split("/").pop() ?? "";
+    const payload = byMethod[method] ?? { ok: true };
+    return new Response(JSON.stringify(payload), { status: 200 });
+  });
+
 beforeAll(() => migrate());
 afterAll(() => {
   closeDb();
@@ -53,7 +84,10 @@ afterAll(() => {
 });
 
 beforeEach(() => {
-  getDb().exec("DELETE FROM published_links");
+  getDb().exec(
+    "DELETE FROM published_links; DELETE FROM publishers; " +
+      "DELETE FROM events; DELETE FROM event_tags; DELETE FROM sources;",
+  );
   setPublishers([]); // reset the registry between tests
   vi.restoreAllMocks();
 });
@@ -166,5 +200,115 @@ describe("publishNewEvent (fan-out)", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(isLinkPublished("@chanA", "3004")).toBe(true);
     expect(isLinkPublished("@chanA2", "3004")).toBe(true);
+  });
+});
+
+describe("upcomingEventsForSources", () => {
+  it("returns only future events from the given sources", () => {
+    const now = 1_800_000_000;
+    upsertEvents([
+      ev({ fbid: "f1", title: "Future A", source: GROUP_A, startTs: now + 3600, endTs: now + 7200 }),
+      ev({ fbid: "p1", title: "Past A", source: GROUP_A, startTs: now - 7200, endTs: now - 3600 }),
+      ev({ fbid: "f2", title: "Future C", source: GROUP_C, startTs: now + 3600, endTs: now + 7200 }),
+    ]);
+    expect(upcomingEventsForSources([GROUP_A], now).map((e) => e.fbid)).toEqual(["f1"]);
+    expect(upcomingEventsForSources([GROUP_A, GROUP_C], now).map((e) => e.fbid).sort()).toEqual(
+      ["f1", "f2"],
+    );
+    expect(upcomingEventsForSources([], now)).toEqual([]);
+  });
+});
+
+describe("DB publishers CRUD", () => {
+  it("inserts, reads, updates and deletes", () => {
+    const now = 1_800_000_000;
+    insertPublisher({
+      id: "P1", label: "L", botToken: "t", chatId: "@c", botUsername: "b",
+      sources: [GROUP_A], active: true, createdAt: now,
+    });
+    expect(getPublisher("P1")?.sources).toEqual([GROUP_A]);
+    expect(getPublisher("P1")?.backfilledAt).toBeNull();
+    expect(listPublishers().length).toBe(1);
+
+    updatePublisher("P1", { active: false, backfilledAt: now });
+    expect(getPublisher("P1")?.active).toBe(false);
+    expect(getPublisher("P1")?.backfilledAt).toBe(now);
+
+    expect(deletePublisher("P1")).toBe(true);
+    expect(getPublisher("P1")).toBeNull();
+  });
+});
+
+describe("backfillPublisher", () => {
+  it("posts future events, records + marks them, and skips on re-run", async () => {
+    const fetchMock = okFetch();
+    const now = Math.floor(Date.now() / 1000);
+    upsertSource(GROUP_A, { type: "group" }, now);
+    upsertEvents([
+      ev({ fbid: "b1", title: "E1", source: GROUP_A, startTs: now + 3600, endTs: now + 7200 }),
+      ev({ fbid: "b2", title: "E2", source: GROUP_A, startTs: now + 3600, endTs: now + 7200 }),
+      ev({ fbid: "old", title: "Past", source: GROUP_A, startTs: now - 7200, endTs: now - 3600 }),
+    ]);
+    insertPublisher({
+      id: "P1", label: "L", botToken: "t", chatId: "@c", botUsername: "b",
+      sources: [GROUP_A], active: true, createdAt: now,
+    });
+
+    const r = await backfillPublisher("P1");
+    expect(r.posted).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(isLinkPublished("@c", "b1")).toBe(true);
+    expect(isLinkPublished("@c", "old")).toBe(false); // past — not sent
+    expect(getPublisher("P1")?.backfilledAt).not.toBeNull();
+
+    const r2 = await backfillPublisher("P1");
+    expect(r2.posted).toBe(0);
+    expect(r2.skipped).toBe(2);
+  });
+});
+
+describe("publishers-api", () => {
+  it("verifyBot maps a Telegram error to BadRequest", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: false, description: "Unauthorized" }), { status: 401 }),
+    );
+    await expect(verifyBot({ botToken: "bad-token" })).rejects.toBeInstanceOf(BadRequest);
+  });
+
+  it("createPublisher verifies bot+chat, stores it, and routes new events to it", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    upsertSource(GROUP_A, { type: "group" }, now);
+    const fetchMock = mockBot({
+      getMe: { ok: true, result: { id: 1, username: "mybot", first_name: "Bot" } },
+      getChat: { ok: true, result: { id: -100, title: "My Channel", type: "channel" } },
+      sendMessage: { ok: true },
+    });
+
+    const view = await createPublisher(
+      { botToken: "123456:ABCDEF-token", chatId: "-100", sources: [GROUP_A] },
+      now,
+    );
+    expect(view.label).toBe("My Channel"); // defaulted to the channel title
+    expect(view.botUsername).toBe("mybot");
+    expect(adminListPublishers().length).toBe(1);
+
+    // The live registry now includes it — a new GROUP_A event gets posted.
+    publishNewEvent(ev({ fbid: "n1", source: GROUP_A }));
+    await flushPublishers();
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith("/sendMessage"))).toBe(true);
+  });
+
+  it("createPublisher rejects an unknown source", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    mockBot({
+      getMe: { ok: true, result: { id: 1, username: "b", first_name: "B" } },
+      getChat: { ok: true, result: { id: 1, title: "C", type: "channel" } },
+    });
+    await expect(
+      createPublisher(
+        { botToken: "123456:ABCDEF-token", chatId: "@c", sources: ["https://www.facebook.com/groups/nope/"] },
+        now,
+      ),
+    ).rejects.toBeInstanceOf(BadRequest);
   });
 });

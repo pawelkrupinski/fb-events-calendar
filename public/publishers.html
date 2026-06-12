@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="pl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kanały Telegram — Wydarzenia FB</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <style>
+      .pub-grid {
+        display: grid;
+        gap: 1rem;
+        grid-template-columns: minmax(0, 1fr);
+        max-width: 920px;
+        margin: 0 auto;
+      }
+      .pub-card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 1rem 1.1rem;
+      }
+      .pub-card h2 {
+        margin: 0 0 0.75rem;
+        font-size: 1.05rem;
+      }
+      .pub-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        align-items: center;
+        margin-bottom: 0.6rem;
+      }
+      .pub-row label.lbl {
+        flex: 0 0 7.5rem;
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+      .pub-row .field {
+        flex: 1 1 12rem;
+      }
+      .hint {
+        color: var(--muted);
+        font-size: 0.82rem;
+        margin: 0.2rem 0 0.6rem;
+      }
+      .ok {
+        color: #2e9e5b;
+      }
+      .err {
+        color: #c0392b;
+      }
+      .src-picker {
+        max-height: 16rem;
+        overflow: auto;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 0.4rem 0.6rem;
+      }
+      .src-picker .src-group-head {
+        font-size: 0.78rem;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+        margin: 0.5rem 0 0.25rem;
+      }
+      .src-item {
+        display: flex;
+        align-items: center;
+        gap: 0.45rem;
+        padding: 0.15rem 0;
+        font-size: 0.9rem;
+      }
+      .src-item .count {
+        color: var(--muted);
+        font-size: 0.8rem;
+      }
+      .pill {
+        display: inline-block;
+        padding: 0.05rem 0.5rem;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+      .pub-list-item {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem 1rem;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .pub-meta {
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+      .pub-srcs {
+        margin-top: 0.5rem;
+        font-size: 0.85rem;
+        color: var(--muted);
+      }
+      .channel-row {
+        display: flex;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar" data-page="publishers"></header>
+
+    <main>
+      <div class="pub-grid">
+        <!-- Create a new channel. -->
+        <form id="create-form" class="pub-card">
+          <h2>Nowy kanał</h2>
+
+          <div class="pub-row">
+            <label class="lbl" for="bot-token">Token bota</label>
+            <input
+              type="text"
+              id="bot-token"
+              class="field"
+              placeholder="123456:ABC-DEF…"
+              autocomplete="off"
+              required
+            />
+            <button type="button" id="verify-bot" class="btn">Sprawdź bota</button>
+          </div>
+          <p id="bot-status" class="hint"></p>
+
+          <div class="pub-row">
+            <label class="lbl" for="chat-id">Kanał</label>
+            <input
+              type="text"
+              id="chat-id"
+              class="field"
+              placeholder="@nazwa_kanału lub -100123…"
+              autocomplete="off"
+              required
+            />
+            <button type="button" id="find-channels" class="btn">
+              Znajdź kanały
+            </button>
+          </div>
+          <div class="channel-row">
+            <select id="channel-select" class="field" style="display: none"></select>
+          </div>
+          <p id="chat-status" class="hint">
+            Dodaj bota do kanału jako administratora, potem kliknij „Znajdź
+            kanały”, aby go odświeżyć i wybrać.
+          </p>
+
+          <div class="pub-row">
+            <label class="lbl" for="pub-label">Nazwa</label>
+            <input
+              type="text"
+              id="pub-label"
+              class="field"
+              placeholder="Opcjonalnie — domyślnie tytuł kanału"
+            />
+          </div>
+
+          <div class="pub-row" style="align-items: flex-start">
+            <label class="lbl">Źródła</label>
+            <div style="flex: 1 1 100%">
+              <input
+                type="search"
+                id="src-search"
+                class="field"
+                placeholder="Filtruj grupy / organizatorów…"
+                style="margin-bottom: 0.4rem"
+              />
+              <div id="src-picker" class="src-picker"></div>
+              <p class="hint">
+                <span id="src-count">0</span> wybranych. Kanał opublikuje przyszłe
+                wydarzenia z tych źródeł, a potem nowe w miarę pobierania.
+              </p>
+            </div>
+          </div>
+
+          <button type="submit" class="btn btn-primary">
+            Utwórz i wyślij przyszłe wydarzenia
+          </button>
+          <p id="create-status" class="hint"></p>
+        </form>
+
+        <!-- Existing channels. -->
+        <div id="publishers"></div>
+      </div>
+    </main>
+
+    <script src="/nav.js"></script>
+    <script src="/publishers.js"></script>
+  </body>
+</html>
