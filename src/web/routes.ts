@@ -30,6 +30,7 @@ import {
   discoverChannels,
   verifyChat,
   createPublisher,
+  editPublisher,
   removePublisher,
   togglePublisher,
   resendBackfill,
@@ -224,6 +225,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   // off its initial backfill of existing future events.
   app.post("/api/publishers", async (req, reply) =>
     guardAsync(reply, () => createPublisher(req.body, now())),
+  );
+
+  // Edit a publisher's label / sources (body: { id, label?, sources? }).
+  app.post("/api/publishers/update", async (req, reply) =>
+    guard(reply, () => editPublisher(req.body)),
   );
 
   // Delete a publisher (body: { id }).

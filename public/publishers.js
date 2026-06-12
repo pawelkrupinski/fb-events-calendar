@@ -44,31 +44,34 @@ let allSources = [];
 
 const LABELS = { group: "Grupy", organizer: "Organizatorzy" };
 
-function renderSources() {
-  const q = document.getElementById("src-search").value.trim().toLowerCase();
-  const picker = document.getElementById("src-picker");
-  picker.innerHTML = "";
+/**
+ * Render the group/organizer checkboxes (grouped by type, filtered by `query`)
+ * into `container`, toggling `selectedSet` and calling `onChange` on each edit.
+ * Shared by the create form and each card's inline editor.
+ */
+function buildPicker(container, selectedSet, query, onChange) {
+  container.innerHTML = "";
   for (const type of ["group", "organizer"]) {
     const items = allSources.filter(
       (s) =>
         s.type === type &&
-        (!q || s.displayLabel.toLowerCase().includes(q) || s.url.toLowerCase().includes(q)),
+        (!query || s.displayLabel.toLowerCase().includes(query) || s.url.toLowerCase().includes(query)),
     );
     if (!items.length) continue;
     const head = document.createElement("div");
     head.className = "src-group-head";
     head.textContent = LABELS[type];
-    picker.appendChild(head);
+    container.appendChild(head);
     for (const s of items) {
       const row = document.createElement("label");
       row.className = "src-item";
       const cb = document.createElement("input");
       cb.type = "checkbox";
-      cb.checked = selected.has(s.url);
+      cb.checked = selectedSet.has(s.url);
       cb.addEventListener("change", () => {
-        if (cb.checked) selected.add(s.url);
-        else selected.delete(s.url);
-        updateSrcCount();
+        if (cb.checked) selectedSet.add(s.url);
+        else selectedSet.delete(s.url);
+        onChange();
       });
       const name = document.createElement("span");
       name.textContent = s.displayLabel;
@@ -76,9 +79,14 @@ function renderSources() {
       count.className = "count";
       count.textContent = `(${s.count})`;
       row.append(cb, name, count);
-      picker.appendChild(row);
+      container.appendChild(row);
     }
   }
+}
+
+function renderSources() {
+  const q = document.getElementById("src-search").value.trim().toLowerCase();
+  buildPicker(document.getElementById("src-picker"), selected, q, updateSrcCount);
   updateSrcCount();
 }
 
@@ -187,6 +195,66 @@ function fmtDate(ts) {
   });
 }
 
+/** Open (or close) the inline label + sources editor inside a publisher card. */
+function toggleEditor(card, p, say) {
+  const box = card.querySelector('[data-role="editor"]');
+  if (box.style.display !== "none") {
+    box.style.display = "none";
+    box.innerHTML = "";
+    return;
+  }
+  const editSel = new Set(p.sources.map((s) => s.url));
+  box.innerHTML = `
+    <div class="pub-row" style="margin:.7rem 0 .3rem">
+      <label class="lbl">Nazwa</label>
+      <input type="text" class="field" data-role="ed-label" value="${escapeHtml(p.label)}" />
+    </div>
+    <div class="pub-row" style="align-items:flex-start">
+      <label class="lbl">Źródła</label>
+      <div style="flex:1 1 100%">
+        <input type="search" class="field" data-role="ed-search" placeholder="Filtruj źródła…" style="margin-bottom:.4rem" />
+        <div class="src-picker" data-role="ed-picker"></div>
+        <p class="hint"><span data-role="ed-count"></span> wybranych. Dodanie źródła wyśle też jego przyszłe wydarzenia.</p>
+      </div>
+    </div>
+    <div class="pub-row" style="margin:0">
+      <button class="btn btn-primary" data-role="ed-save">Zapisz</button>
+      <button class="btn" data-role="ed-cancel">Anuluj</button>
+    </div>
+  `;
+  box.style.display = "";
+
+  const picker = box.querySelector('[data-role="ed-picker"]');
+  const countEl = box.querySelector('[data-role="ed-count"]');
+  const search = box.querySelector('[data-role="ed-search"]');
+  const updateCount = () => (countEl.textContent = String(editSel.size));
+  const render = () => {
+    buildPicker(picker, editSel, search.value.trim().toLowerCase(), updateCount);
+    updateCount();
+  };
+  render();
+  search.addEventListener("input", render);
+
+  box.querySelector('[data-role="ed-cancel"]').addEventListener("click", () => {
+    box.style.display = "none";
+    box.innerHTML = "";
+  });
+  box.querySelector('[data-role="ed-save"]').addEventListener("click", async () => {
+    const sources = [...editSel];
+    if (!sources.length) return say("Wybierz co najmniej jedno źródło.", "err");
+    try {
+      await api("POST", "/api/publishers/update", {
+        id: p.id,
+        label: box.querySelector('[data-role="ed-label"]').value.trim() || undefined,
+        sources,
+      });
+      loadPublishers();
+    } catch (err) {
+      say(err.message, "err");
+    }
+  });
+}
+
 function publisherCard(p) {
   const card = document.createElement("div");
   card.className = "pub-card";
@@ -215,12 +283,14 @@ function publisherCard(p) {
       </div>
       <div class="pub-row" style="margin:0">
         <a class="btn" href="${escapeHtml(p.calendarUrl)}" target="_blank">Kalendarz ↗</a>
+        <button class="btn" data-act="edit">Edytuj</button>
         <button class="btn" data-act="toggle">${p.active ? "Wstrzymaj" : "Wznów"}</button>
         <button class="btn" data-act="backfill">Wyślij brakujące</button>
         <button class="btn" data-act="delete">Usuń</button>
       </div>
     </div>
     <div class="pub-srcs">${srcList || "—"}</div>
+    <div class="pub-editor" data-role="editor" style="display:none"></div>
     <p class="hint" data-role="msg"></p>
   `;
 
@@ -229,6 +299,10 @@ function publisherCard(p) {
     msg.textContent = m || "";
     msg.className = "hint" + (kind ? " " + kind : "");
   };
+
+  card.querySelector('[data-act="edit"]').addEventListener("click", () =>
+    toggleEditor(card, p, say),
+  );
 
   card.querySelector('[data-act="toggle"]').addEventListener("click", async () => {
     try {

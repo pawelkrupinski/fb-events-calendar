@@ -30,9 +30,8 @@ const {
   flushPublishers,
   backfillPublisher,
 } = await import("../src/telegram.js");
-const { createPublisher, verifyBot, adminListPublishers } = await import(
-  "../src/web/publishers-api.js"
-);
+const { createPublisher, editPublisher, verifyBot, adminListPublishers } =
+  await import("../src/web/publishers-api.js");
 const { BadRequest } = await import("../src/web/admin-api.js");
 
 const GROUP_A = "https://www.facebook.com/groups/aaa/";
@@ -296,6 +295,27 @@ describe("publishers-api", () => {
     publishNewEvent(ev({ fbid: "n1", source: GROUP_A }));
     await flushPublishers();
     expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith("/sendMessage"))).toBe(true);
+  });
+
+  it("editPublisher updates label + sources and re-routes new events", async () => {
+    const fetchMock = okFetch();
+    const now = Math.floor(Date.now() / 1000);
+    upsertSource(GROUP_A, { type: "group" }, now);
+    upsertSource(GROUP_C, { type: "group" }, now);
+    insertPublisher({
+      id: "P1", label: "Old", botToken: "t", chatId: "@c", botUsername: "b",
+      sources: [GROUP_A], active: true, createdAt: now,
+    });
+
+    const view = editPublisher({ id: "P1", label: "New", sources: [GROUP_A, GROUP_C] });
+    expect(view.label).toBe("New");
+    expect(getPublisher("P1")?.sources.slice().sort()).toEqual([GROUP_A, GROUP_C].sort());
+
+    // The newly-added source now routes — an event from GROUP_C gets posted.
+    publishNewEvent(ev({ fbid: "x1", source: GROUP_C }));
+    await flushPublishers();
+    expect(isLinkPublished("@c", "x1")).toBe(true);
+    expect(fetchMock).toHaveBeenCalled();
   });
 
   it("createPublisher rejects an unknown source", async () => {

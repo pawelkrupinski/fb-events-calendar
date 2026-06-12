@@ -203,6 +203,50 @@ export function togglePublisher(input: unknown): PublisherView {
   return toView(parsed.data.id);
 }
 
+const editSchema = idSchema.extend({
+  label: z.string().optional(),
+  sources: z.array(z.string()).min(1, "Pick at least one group or organizer.").optional(),
+});
+
+/**
+ * Edit a publisher's label and/or its watched source set (the bot + channel are
+ * fixed — delete and recreate to change those). Refreshes the live registry so
+ * routing reflects the new sources immediately; when sources are added, kicks a
+ * backfill so the newly-covered groups' future events are sent too (already-sent
+ * events are skipped, so removing then re-adding a source never re-spams).
+ */
+export function editPublisher(input: unknown): PublisherView {
+  const parsed = editSchema.safeParse(input);
+  if (!parsed.success) {
+    throw new BadRequest(parsed.error.issues[0]?.message ?? "Invalid input.");
+  }
+  const current = getPublisher(parsed.data.id);
+  if (!current) throw new BadRequest("Unknown publisher.");
+
+  const patch: { label?: string; sources?: string[] } = {};
+  if (parsed.data.label !== undefined) patch.label = parsed.data.label.trim() || current.label;
+
+  let added: string[] = [];
+  if (parsed.data.sources !== undefined) {
+    const sources = parsed.data.sources.map(normalizeUrl);
+    for (const url of sources) {
+      if (!getSource(url)) throw new BadRequest(`Not a tracked source: ${url}`);
+    }
+    patch.sources = sources;
+    added = sources.filter((s) => !current.sources.includes(s));
+  }
+
+  updatePublisher(parsed.data.id, patch);
+  reloadPublishers();
+  // Newly-added sources may bring future events we haven't posted — send them.
+  if (added.length > 0 && !isBackfilling(parsed.data.id)) {
+    void backfillPublisher(parsed.data.id).catch((err) =>
+      console.error(`[publishers] backfill of ${parsed.data.id} failed:`, err),
+    );
+  }
+  return toView(parsed.data.id);
+}
+
 /** Re-run a publisher's backfill (sends any future events it hasn't posted). */
 export function resendBackfill(input: unknown): { started: boolean } {
   const parsed = idSchema.safeParse(input);
