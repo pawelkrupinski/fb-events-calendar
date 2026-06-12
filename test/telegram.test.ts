@@ -264,6 +264,38 @@ describe("backfillPublisher", () => {
     expect(r2.posted).toBe(0);
     expect(r2.skipped).toBe(2);
   });
+
+  it("follows a group→supergroup migration and persists the new chat id", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    upsertSource(GROUP_A, { type: "group" }, now);
+    upsertEvents([
+      ev({ fbid: "m1", title: "M1", source: GROUP_A, startTs: now + 3600, endTs: now + 7200 }),
+    ]);
+    insertPublisher({
+      id: "PM", label: "L", botToken: "t", chatId: "-111", botUsername: "b",
+      sources: [GROUP_A], active: true, createdAt: now,
+    });
+    // The old id is rejected with migrate_to_chat_id; the new id accepts.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const body = JSON.parse((init as RequestInit).body as string);
+      if (String(body.chat_id) === "-111") {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            description: "group chat was upgraded to a supergroup chat",
+            parameters: { migrate_to_chat_id: -1001999 },
+          }),
+          { status: 400 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const r = await backfillPublisher("PM");
+    expect(r.posted).toBe(1);
+    expect(getPublisher("PM")?.chatId).toBe("-1001999"); // persisted
+    expect(isLinkPublished("-1001999", "m1")).toBe(true);
+  });
 });
 
 describe("publishers-api", () => {

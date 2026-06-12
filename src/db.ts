@@ -636,19 +636,20 @@ export function insertPublisher(
 /** Patch a publisher's mutable fields. Returns the updated row (or null). */
 export function updatePublisher(
   id: string,
-  patch: Partial<Pick<Publisher, "label" | "sources" | "active" | "backfilledAt">>,
+  patch: Partial<Pick<Publisher, "label" | "chatId" | "sources" | "active" | "backfilledAt">>,
 ): Publisher | null {
   const existing = getPublisher(id);
   if (!existing) return null;
   const next = { ...existing, ...patch };
   getDb()
     .prepare(
-      `UPDATE publishers SET label = :label, sources = :sources,
+      `UPDATE publishers SET label = :label, chat_id = :chat_id, sources = :sources,
          active = :active, backfilled_at = :backfilled_at WHERE id = :id`,
     )
     .run({
       id,
       label: next.label,
+      chat_id: next.chatId,
       sources: JSON.stringify(next.sources),
       active: next.active ? 1 : 0,
       backfilled_at: next.backfilledAt,

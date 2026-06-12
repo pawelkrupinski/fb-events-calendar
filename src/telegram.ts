@@ -39,6 +39,24 @@ interface TelegramResponse<T = unknown> {
   ok: boolean;
   result?: T;
   description?: string;
+  /** Extra hints Telegram returns on errors (e.g. migrate_to_chat_id, retry_after). */
+  parameters?: { migrate_to_chat_id?: number; retry_after?: number };
+}
+
+/** A non-ok Bot API reply, carrying Telegram's error `parameters`. */
+export class TelegramError extends Error {
+  constructor(
+    message: string,
+    readonly parameters?: TelegramResponse["parameters"],
+  ) {
+    super(message);
+    this.name = "TelegramError";
+  }
+  /** The supergroup id a basic group was upgraded to, if that's why we failed. */
+  get migrateToChatId(): string | null {
+    const id = this.parameters?.migrate_to_chat_id;
+    return id != null ? String(id) : null;
+  }
 }
 
 /** Call a Bot API method; returns its `result`, or throws on a non-ok reply. */
@@ -56,8 +74,9 @@ async function callBot<T>(
   });
   const json = (await res.json().catch(() => ({}))) as TelegramResponse<T>;
   if (!json.ok) {
-    throw new Error(
+    throw new TelegramError(
       `Telegram ${method} failed (${res.status}): ${json.description ?? "unknown error"}`,
+      json.parameters,
     );
   }
   return json.result as T;
@@ -70,6 +89,30 @@ export async function sendMessage(
   text: string,
 ): Promise<void> {
   await callBot(botToken, "sendMessage", { chat_id: chatId, text });
+}
+
+/**
+ * Send to a channel, transparently following a group→supergroup upgrade: when
+ * Telegram rejects the old id with `migrate_to_chat_id`, retry on the new id and
+ * return whichever id actually delivered, so the caller can persist it. Other
+ * errors propagate.
+ */
+export async function sendMessageFollowingMigration(
+  botToken: string,
+  chatId: string,
+  text: string,
+): Promise<string> {
+  try {
+    await sendMessage(botToken, chatId, text);
+    return chatId;
+  } catch (err) {
+    if (err instanceof TelegramError && err.migrateToChatId) {
+      const next = err.migrateToChatId;
+      await sendMessage(botToken, next, text);
+      return next;
+    }
+    throw err;
+  }
 }
 
 export interface BotInfo {
@@ -182,7 +225,8 @@ export class TelegramPublisher {
   readonly id: string | undefined;
   readonly label: string;
   private readonly botToken: string;
-  private readonly chatId: string;
+  /** Mutable: may change if the channel migrates group→supergroup. */
+  private chatId: string;
   /** Watched source urls (groups ∪ organizers), normalized for matching. */
   private readonly sources: Set<string>;
   private queue: Promise<void> = Promise.resolve();
@@ -225,11 +269,26 @@ export class TelegramPublisher {
 
   private async publish(ev: AppEvent): Promise<void> {
     if (isLinkPublished(this.chatId, ev.fbid)) return; // already announced here
-    await sendMessage(this.botToken, this.chatId, eventMessage(ev));
+    const used = await sendMessageFollowingMigration(
+      this.botToken,
+      this.chatId,
+      eventMessage(ev),
+    );
+    if (used !== this.chatId) this.migrateTo(used);
     recordPublishedLink(this.chatId, ev.fbid, Math.floor(Date.now() / 1000));
     this.posted++;
     console.log(`[telegram:${this.label}] posted "${ev.title}" (${this.posted} this run)`);
     await sleep(POST_GAP_MS);
+  }
+
+  /** Persist a group→supergroup id change so future sends use the new id. */
+  private migrateTo(newChatId: string): void {
+    console.log(`[telegram:${this.label}] channel migrated → ${newChatId}`);
+    this.chatId = newChatId;
+    if (this.id) {
+      updatePublisher(this.id, { chatId: newChatId });
+      reloadPublishers(); // rebuild the registry so other entries pick it up too
+    }
   }
 }
 
@@ -318,19 +377,30 @@ export async function backfillPublisher(
   try {
     const pub = getPublisher(id);
     if (!pub) throw new Error(`unknown publisher ${id}`);
+    let chatId = pub.chatId; // may change if the channel migrates mid-backfill
     const nowTs = Math.floor(Date.now() / 1000);
     const events = dedupeOccurrences(upcomingEventsForSources(pub.sources, nowTs));
     console.log(
       `[telegram:${pub.label}] backfilling ${events.length} future event(s)…`,
     );
     for (const ev of events) {
-      if (isLinkPublished(pub.chatId, ev.fbid)) {
+      if (isLinkPublished(chatId, ev.fbid)) {
         skipped++;
         continue;
       }
       try {
-        await sendMessage(pub.botToken, pub.chatId, eventMessage(ev));
-        recordPublishedLink(pub.chatId, ev.fbid, Math.floor(Date.now() / 1000));
+        const used = await sendMessageFollowingMigration(
+          pub.botToken,
+          chatId,
+          eventMessage(ev),
+        );
+        if (used !== chatId) {
+          console.log(`[telegram:${pub.label}] channel migrated → ${used}`);
+          chatId = used;
+          updatePublisher(id, { chatId });
+          reloadPublishers();
+        }
+        recordPublishedLink(chatId, ev.fbid, Math.floor(Date.now() / 1000));
         posted++;
         await sleep(POST_GAP_MS);
       } catch (err) {
