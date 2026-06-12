@@ -1,0 +1,25 @@
+{
+  "_comment": "Copy to telegram-publishers.json. Each entry publishes new event links from its groups/organizers to one Telegram channel. Create the bot with @BotFather and make it an admin of the channel. botToken may be a literal '<id>:<secret>' or 'env:NAME' to read it from the environment (.env). chatId is the channel @username or numeric id (e.g. -1001234567890). groups/organizers are the exact watchlist source urls whose events should be posted.",
+  "publishers": [
+    {
+      "label": "Music",
+      "botToken": "env:TG_BOT_TOKEN",
+      "chatId": "@poznan_music_events",
+      "groups": [
+        "https://www.facebook.com/groups/EXAMPLE_music_group/"
+      ],
+      "organizers": [
+        "https://www.facebook.com/EXAMPLE_club/"
+      ]
+    },
+    {
+      "label": "Sports",
+      "botToken": "env:TG_BOT_TOKEN",
+      "chatId": "-1001234567890",
+      "groups": [
+        "https://www.facebook.com/groups/EXAMPLE_sports_group/"
+      ],
+      "organizers": []
+    }
+  ]
+}

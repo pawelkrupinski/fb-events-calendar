@@ -5,6 +5,7 @@ dist/
 *.db-wal
 *.db-shm
 .env
+telegram-publishers.json
 .auth/
 data/
 *.log

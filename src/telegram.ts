@@ -1,311 +1,210 @@
-import { config } from "./config.js";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { z } from "zod";
+import { ROOT } from "./config.js";
 import type { AppEvent } from "./models.js";
-import {
-  FbClient,
-  type FbChannel,
-  type FbCrawlListener,
-} from "./scraper/fb-client.js";
-import { knownPublishedEventIds, recordPublishedEvent } from "./db.js";
+import { isLinkPublished, recordPublishedLink } from "./db.js";
 
 /**
- * Publish newly-discovered Facebook events to a Telegram channel via a bot.
+ * Publish new event links to Telegram channels.
  *
- * The reusable piece is {@link TelegramPublisher}: an {@link FbCrawlListener}
- * that posts each new event the crawler hands it and remembers what it posted
- * (in the `published_events` table) so a later crawl never announces the same
- * event twice. Drop it into any {@link FbClient} — including the main scraper's
- * crawl, so publishing adds no extra Facebook traffic.
+ * Each {@link TelegramPublisher} is a listener configured with a set of groups
+ * and organizers, a channel, and a bot: when the app fetches a new event, the
+ * publisher posts its link to the channel — but only if the event came from one
+ * of its watched sources. Several can run at once (e.g. music groups → one
+ * channel, sports organizers → another), each filtering and deduping on its own.
  *
- * {@link watchAndPublish} is the batteries-included entry point the request
- * asks for: give it a set of groups, a channel id and a bot token and it builds
- * an {@link FbClient}, wires the publisher in, and starts crawling on a
- * schedule — notifying the channel of new events as they appear.
+ * Routes are declared in `telegram-publishers.json` at the repo root (see
+ * `telegram-publishers.example.json`); {@link publishNewEvent} fans a freshly
+ * fetched event out to every matching publisher. The scraper calls it for each
+ * new event it stores — see `scraper/run.ts`.
  */
 
 // ── Bot API ──────────────────────────────────────────────────────────────────
 
 const API_BASE = "https://api.telegram.org";
 
-/** Telegram caption limit is 1024 chars; plain messages allow 4096. */
-const CAPTION_LIMIT = 1024;
-const MESSAGE_LIMIT = 4096;
-
 interface TelegramResponse {
   ok: boolean;
   description?: string;
-  error_code?: number;
 }
 
-async function callBot(
+/** Post a plain-text message (Telegram renders a link preview for any URL). */
+export async function sendMessage(
   botToken: string,
-  method: string,
-  body: Record<string, unknown>,
-): Promise<TelegramResponse> {
-  const res = await fetch(`${API_BASE}/bot${botToken}/${method}`, {
+  chatId: string,
+  text: string,
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/bot${botToken}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ chat_id: chatId, text }),
     // Bound the call so a hung request can't stall a crawl that flushes posts.
     signal: AbortSignal.timeout(15000),
   });
   const json = (await res.json().catch(() => ({}))) as TelegramResponse;
   if (!json.ok) {
     throw new Error(
-      `Telegram ${method} failed (${res.status}): ${json.description ?? "unknown error"}`,
+      `Telegram sendMessage failed (${res.status}): ${json.description ?? "unknown error"}`,
     );
   }
-  return json;
 }
 
-/** Send a plain HTML message to `chatId`. */
-export function sendMessage(
-  botToken: string,
-  chatId: string,
-  text: string,
-): Promise<TelegramResponse> {
-  return callBot(botToken, "sendMessage", {
-    chat_id: chatId,
-    text: text.slice(0, MESSAGE_LIMIT),
-    parse_mode: "HTML",
-    disable_web_page_preview: false,
-  });
+// ── Publisher ──────────────────────────────────────────────────────────────────
+
+export interface PublisherConfig {
+  /** Human label for logs (e.g. "Music"). */
+  label?: string;
+  /** Bot token "<id>:<secret>" (already resolved — see {@link loadPublishers}). */
+  botToken: string;
+  /** Channel id: @username or numeric (e.g. -1001234567890). */
+  chatId: string;
+  /** Group urls whose events this route publishes. */
+  groups?: string[];
+  /** Organizer urls whose events this route publishes. */
+  organizers?: string[];
 }
 
-/** Send a photo with an HTML caption to `chatId`. */
-export function sendPhoto(
-  botToken: string,
-  chatId: string,
-  photoUrl: string,
-  caption: string,
-): Promise<TelegramResponse> {
-  return callBot(botToken, "sendPhoto", {
-    chat_id: chatId,
-    photo: photoUrl,
-    caption: caption.slice(0, CAPTION_LIMIT),
-    parse_mode: "HTML",
-  });
-}
+/** Normalize a source url for matching (drop trailing slashes, lowercase). */
+const normalizeSource = (url: string): string =>
+  url.trim().replace(/\/+$/, "").toLowerCase();
 
-// ── Message formatting ─────────────────────────────────────────────────────────
-
-/** Default timezone for date display when an event carries none. */
-const DEFAULT_TZ = "Europe/Warsaw";
-const LOCALE = "pl-PL";
-
-const escapeHtml = (s: string): string =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
-/** Human-readable date/time line, rendered in the event's timezone. */
-function formatWhen(ev: AppEvent): string {
-  const tz = ev.timezone || DEFAULT_TZ;
-  const start = new Date(ev.startTs * 1000);
-  const day = new Intl.DateTimeFormat(LOCALE, {
-    weekday: "long",
-    day: "numeric",
-    month: "long",
-    timeZone: tz,
-  }).format(start);
-  const time = new Intl.DateTimeFormat(LOCALE, {
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZone: tz,
-  }).format(start);
-  let line = `${day}, ${time}`;
-  // Append the end time when it's the same calendar day (a tidy "18:00–22:00").
-  if (ev.endTs) {
-    const end = new Date(ev.endTs * 1000);
-    const sameDay =
-      new Intl.DateTimeFormat(LOCALE, { dateStyle: "short", timeZone: tz }).format(start) ===
-      new Intl.DateTimeFormat(LOCALE, { dateStyle: "short", timeZone: tz }).format(end);
-    if (sameDay) {
-      const endTime = new Intl.DateTimeFormat(LOCALE, {
-        hour: "2-digit",
-        minute: "2-digit",
-        timeZone: tz,
-      }).format(end);
-      line += `–${endTime}`;
-    }
-  }
-  return line;
-}
+/** The event's canonical link — its url, or one built from the fbid. */
+const eventLink = (ev: AppEvent): string =>
+  ev.url ?? `https://www.facebook.com/events/${ev.fbid}/`;
 
 /**
- * Render an event as the HTML body of a Telegram post. Kept under the caption
- * limit so the same text works whether we attach the cover photo or not.
+ * A single route: publishes new events from its watched groups + organizers to
+ * one Telegram channel. Posts are serialized through an internal queue (Telegram
+ * rate-limits a channel) and best-effort — a failed send is logged and left
+ * unrecorded, so the next crawl that re-surfaces the event retries it.
  */
-export function formatEvent(ev: AppEvent): string {
-  const lines: string[] = [];
-  const title = ev.url
-    ? `<a href="${escapeHtml(ev.url)}">${escapeHtml(ev.title)}</a>`
-    : escapeHtml(ev.title);
-  lines.push(`📅 <b>${title}</b>`);
-  lines.push(`🕒 ${escapeHtml(formatWhen(ev))}`);
-
-  const place = ev.location || ev.city;
-  if (place) lines.push(`📍 ${escapeHtml(place)}`);
-
-  if (ev.description) {
-    // Trim the description so the whole post stays within a photo caption.
-    const max = 400;
-    const desc = ev.description.trim().replace(/\s+/g, " ");
-    const clipped = desc.length > max ? `${desc.slice(0, max - 1)}…` : desc;
-    lines.push("");
-    lines.push(escapeHtml(clipped));
-  }
-  return lines.join("\n");
-}
-
-// ── Publisher (FbClient listener) ────────────────────────────────────────────
-
-export interface TelegramPublisherOptions {
-  /** Bot token ("<id>:<secret>"); defaults to config.TELEGRAM_BOT_TOKEN. */
-  botToken?: string;
-  /** Channel id (@username or -100… numeric); defaults to config.TELEGRAM_CHAT_ID. */
-  chatId?: string;
-}
-
-/**
- * An {@link FbCrawlListener} that announces each new event to a Telegram
- * channel and records it so it's never posted twice. Wire it into any
- * {@link FbClient}:
- *
- * ```ts
- * const publisher = new TelegramPublisher({ botToken, chatId });
- * new FbClient({ groups, knownIds: publisher.knownIds, listener: publisher, frequency }).start();
- * ```
- *
- * Posts are serialized through an internal queue (Telegram rate-limits a
- * channel to a few messages a second) and are best-effort: a failed send is
- * logged and the event is left unrecorded, so the next crawl retries it.
- */
-export class TelegramPublisher implements FbCrawlListener {
+export class TelegramPublisher {
+  readonly label: string;
   private readonly botToken: string;
   private readonly chatId: string;
-  /** Tail of the send queue — chains posts so they go out one at a time, in order. */
+  /** Watched source urls (groups ∪ organizers), normalized for matching. */
+  private readonly sources: Set<string>;
   private queue: Promise<void> = Promise.resolve();
   private posted = 0;
 
-  constructor(opts: TelegramPublisherOptions = {}) {
-    this.botToken = opts.botToken ?? config.TELEGRAM_BOT_TOKEN;
-    this.chatId = opts.chatId ?? config.TELEGRAM_CHAT_ID;
+  constructor(cfg: PublisherConfig) {
+    this.label = cfg.label ?? cfg.chatId;
+    this.botToken = cfg.botToken;
+    this.chatId = cfg.chatId;
+    this.sources = new Set(
+      [...(cfg.groups ?? []), ...(cfg.organizers ?? [])].map(normalizeSource),
+    );
   }
 
-  /** Whether a usable bot token + chat id are configured. */
+  /** Whether this route is usable (has a bot token, a channel, and sources). */
   get enabled(): boolean {
-    return Boolean(this.botToken && this.chatId);
+    return Boolean(this.botToken && this.chatId && this.sources.size > 0);
   }
 
-  /**
-   * Ids already announced — pass as an {@link FbClient}'s `knownIds` so it skips
-   * re-fetching (and re-posting) events we've already sent. Bound so it can be
-   * handed off as a bare callback.
-   */
-  knownIds = (): Set<string> => knownPublishedEventIds();
+  /** Whether `ev` came from one of this route's watched sources. */
+  matches(ev: AppEvent): boolean {
+    return this.sources.has(normalizeSource(ev.source));
+  }
 
-  /** FbClient calls this the instant it parses a new upcoming event. */
+  /** Offer a freshly-fetched event; published only if enabled and it matches. */
   onEvent = (ev: AppEvent): void => {
-    if (!this.enabled) return;
-    // Chain onto the queue so sends never overlap, and swallow errors per-event
-    // (one bad post must not stall the rest or crash the crawl).
+    if (!this.enabled || !this.matches(ev)) return;
+    // Chain onto the queue so sends never overlap, and isolate failures per
+    // event (one bad post must not stall the rest or crash the crawl).
     this.queue = this.queue.then(() => this.publish(ev)).catch((err) => {
-      console.error(`[telegram] failed to publish ${ev.fbid}:`, err);
+      console.error(`[telegram:${this.label}] failed to publish ${ev.fbid}:`, err);
     });
   };
 
-  /** Resolve once every queued post has been sent (or failed). */
+  /** Resolve once every queued post for this route has been sent (or failed). */
   async flush(): Promise<void> {
     await this.queue;
   }
 
   private async publish(ev: AppEvent): Promise<void> {
-    const text = formatEvent(ev);
-    try {
-      if (ev.coverUrl) await sendPhoto(this.botToken, this.chatId, ev.coverUrl, text);
-      else await sendMessage(this.botToken, this.chatId, text);
-    } catch (err) {
-      // A bad/expired cover URL is the usual sendPhoto failure — fall back to a
-      // plain message so the event still gets announced.
-      if (ev.coverUrl) {
-        await sendMessage(this.botToken, this.chatId, text);
-      } else {
-        throw err;
-      }
-    }
-    recordPublishedEvent(ev.fbid, Math.floor(Date.now() / 1000));
+    if (isLinkPublished(this.chatId, ev.fbid)) return; // already announced here
+    await sendMessage(this.botToken, this.chatId, `${ev.title}\n${eventLink(ev)}`);
+    recordPublishedLink(this.chatId, ev.fbid, Math.floor(Date.now() / 1000));
     this.posted++;
-    console.log(`[telegram] posted "${ev.title}" (${this.posted} this run)`);
+    console.log(`[telegram:${this.label}] posted "${ev.title}" (${this.posted} this run)`);
   }
 }
 
-// ── Convenience entry point ──────────────────────────────────────────────────
+// ── Config + registry ────────────────────────────────────────────────────────
 
-export interface WatchAndPublishOptions {
-  /** Groups to watch — full FB urls, or {@link FbChannel} objects. */
-  groups: Array<string | FbChannel>;
-  /** Organizers to watch as well (optional). */
-  organizers?: Array<string | FbChannel>;
-  /** Channel id; defaults to config.TELEGRAM_CHAT_ID. */
-  channelId?: string;
-  /** Bot token; defaults to config.TELEGRAM_BOT_TOKEN. */
-  botToken?: string;
-  /** Cron schedule for the crawl; defaults to config.CRON_SCHEDULE. */
-  frequency?: string;
-  /** Crawl immediately on start in addition to the schedule (default true). */
-  crawlNow?: boolean;
-}
+const ROUTE_FILE = "telegram-publishers.json";
 
-const toChannel = (c: string | FbChannel, type: FbChannel["type"]): FbChannel =>
-  typeof c === "string" ? { url: c, type } : c;
+const routeFileSchema = z
+  .object({
+    publishers: z
+      .array(
+        z.object({
+          label: z.string().optional(),
+          // A literal token, or "env:NAME" to read it from the environment so
+          // secrets stay out of the committed config.
+          botToken: z.string(),
+          chatId: z.string(),
+          groups: z.array(z.string()).default([]),
+          organizers: z.array(z.string()).default([]),
+        }),
+      )
+      .default([]),
+  })
+  .default({ publishers: [] });
+
+const resolveToken = (token: string): string =>
+  token.startsWith("env:") ? (process.env[token.slice(4)] ?? "") : token;
 
 /**
- * Watch a set of Facebook groups (and optional organizers) and publish their
- * new events to a Telegram channel via a bot.
- *
- * Builds an {@link FbClient} wired to a {@link TelegramPublisher}: the client
- * crawls the channels on `frequency`, skips events already posted, and the
- * publisher announces the rest to the channel. Returns the client and publisher
- * so the caller can stop the schedule or trigger an extra crawl.
- *
- * ```ts
- * watchAndPublish({
- *   groups: ["https://www.facebook.com/groups/pozwyd/"],
- *   channelId: "@my_events",
- *   botToken: "123456:ABC...",
- *   frequency: "0 *\/6 * * *",
- * });
- * ```
+ * Build the configured publishers from `telegram-publishers.json`. Missing file
+ * → no publishers (publishing is simply off). `env:NAME` bot tokens are resolved
+ * against the environment, and entries left without a usable token/channel are
+ * dropped with a warning rather than silently swallowing events.
  */
-export function watchAndPublish(opts: WatchAndPublishOptions): {
-  client: FbClient;
-  publisher: TelegramPublisher;
-} {
-  const publisher = new TelegramPublisher({
-    botToken: opts.botToken,
-    chatId: opts.channelId,
-  });
-  if (!publisher.enabled) {
-    throw new Error(
-      "watchAndPublish: a bot token and channel id are required " +
-        "(pass botToken/channelId, or set TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID).",
-    );
+export function loadPublishers(): TelegramPublisher[] {
+  const path = resolve(ROOT, ROUTE_FILE);
+  if (!existsSync(path)) return [];
+  const parsed = routeFileSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+  const publishers: TelegramPublisher[] = [];
+  for (const entry of parsed.publishers) {
+    const pub = new TelegramPublisher({ ...entry, botToken: resolveToken(entry.botToken) });
+    if (!pub.enabled) {
+      console.warn(
+        `[telegram] publisher "${pub.label}" is missing a bot token, channel, ` +
+          "or sources — skipping it.",
+      );
+      continue;
+    }
+    publishers.push(pub);
   }
+  return publishers;
+}
 
-  const groups = opts.groups.map((g) => toChannel(g, "group"));
-  const organizers = (opts.organizers ?? []).map((o) => toChannel(o, "organizer"));
+// Loaded once and cached — the route file is read at startup, not per event.
+let registry: TelegramPublisher[] | null = null;
 
-  const client = new FbClient({
-    groups,
-    organizers,
-    listener: publisher,
-    knownIds: publisher.knownIds,
-    frequency: opts.frequency ?? config.CRON_SCHEDULE,
-  });
-
-  client.start();
-  if (opts.crawlNow !== false) {
-    void client.crawlOnce().catch((err) =>
-      console.error("[telegram] initial crawl failed:", err),
-    );
+/** The active publishers (lazy-loaded from the route file, then cached). */
+export function publishers(): TelegramPublisher[] {
+  if (registry === null) {
+    registry = loadPublishers();
+    if (registry.length)
+      console.log(`[telegram] ${registry.length} publisher(s) configured`);
   }
-  return { client, publisher };
+  return registry;
+}
+
+/** Replace the cached registry — for tests, or after editing the route file. */
+export function setPublishers(list: TelegramPublisher[]): void {
+  registry = list;
+}
+
+/** Fan a freshly-fetched event out to every matching publisher. */
+export function publishNewEvent(ev: AppEvent): void {
+  for (const p of publishers()) p.onEvent(ev);
+}
+
+/** Wait for every publisher's queued posts to drain (best-effort). */
+export async function flushPublishers(): Promise<void> {
+  await Promise.all(publishers().map((p) => p.flush()));
 }

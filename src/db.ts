@@ -64,12 +64,15 @@ export function migrate(): void {
       scraped_at INTEGER NOT NULL
     );
 
-    -- Events already announced to the Telegram channel. Remembered so a later
-    -- crawl that re-discovers the same event doesn't post it again, and so the
-    -- publisher's FbClient can skip re-fetching their detail pages entirely.
-    CREATE TABLE IF NOT EXISTS published_events (
-      fbid         TEXT PRIMARY KEY,
-      published_at INTEGER NOT NULL
+    -- Events already announced to a Telegram channel, keyed by (channel, event)
+    -- so each publisher route dedupes independently — a re-discovered event is
+    -- never posted twice to the same channel, but distinct channels each get it.
+    DROP TABLE IF EXISTS published_events; -- superseded by published_links
+    CREATE TABLE IF NOT EXISTS published_links (
+      chat_id      TEXT NOT NULL,
+      fbid         TEXT NOT NULL,
+      published_at INTEGER NOT NULL,
+      PRIMARY KEY (chat_id, fbid)
     );
 
     -- Watchlist sources (groups/organizers), the editable source of truth that
@@ -543,27 +546,31 @@ export function recordPastEvents(ids: string[], scrapedAt: number): number {
   return inserted;
 }
 
-/** fbids already announced to the Telegram channel (see published_events). */
-export function knownPublishedEventIds(): Set<string> {
+/** Whether `fbid` was already published to the channel `chatId`. */
+export function isLinkPublished(chatId: string, fbid: string): boolean {
   const d = getDb();
-  const rows = d
-    .prepare(`SELECT fbid FROM published_events`)
-    .all() as unknown as Array<{ fbid: string }>;
-  return new Set(rows.map((r) => r.fbid));
+  const row = d
+    .prepare(`SELECT 1 FROM published_links WHERE chat_id = :c AND fbid = :f`)
+    .get({ c: chatId, f: fbid });
+  return row !== undefined;
 }
 
 /**
- * Mark `fbid` as published to Telegram. INSERT OR IGNORE, so re-marking is a
- * no-op. Returns true if this was the first time (a row was inserted) — the
- * caller uses that to avoid double-posting under concurrency.
+ * Mark `fbid` as published to channel `chatId`. INSERT OR IGNORE, so re-marking
+ * is a no-op. Returns true if this was the first time (a row was inserted).
  */
-export function recordPublishedEvent(fbid: string, publishedAt: number): boolean {
+export function recordPublishedLink(
+  chatId: string,
+  fbid: string,
+  publishedAt: number,
+): boolean {
   const d = getDb();
   const res = d
     .prepare(
-      `INSERT OR IGNORE INTO published_events (fbid, published_at) VALUES (:fbid, :published_at)`,
+      `INSERT OR IGNORE INTO published_links (chat_id, fbid, published_at)
+       VALUES (:c, :f, :t)`,
     )
-    .run({ fbid, published_at: publishedAt });
+    .run({ c: chatId, f: fbid, t: publishedAt });
   return Number(res.changes) > 0;
 }
 

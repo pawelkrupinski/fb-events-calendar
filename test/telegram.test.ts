@@ -4,29 +4,32 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AppEvent } from "../src/models.js";
 
-// Throwaway DB + Telegram creds, set before importing modules that read config.
+// Throwaway DB, set before importing modules that read config.
 const tmp = mkdtempSync(join(tmpdir(), "fbcal-telegram-"));
 process.env.DB_PATH = join(tmp, "test.db");
-process.env.TELEGRAM_BOT_TOKEN = "123:TESTTOKEN";
-process.env.TELEGRAM_CHAT_ID = "@test_channel";
 
-const { migrate, knownPublishedEventIds, closeDb, getDb } = await import("../src/db.js");
-const { formatEvent, TelegramPublisher } = await import("../src/telegram.js");
+const { migrate, isLinkPublished, closeDb, getDb } = await import("../src/db.js");
+const { TelegramPublisher, publishNewEvent, setPublishers, flushPublishers } =
+  await import("../src/telegram.js");
+
+const GROUP_A = "https://www.facebook.com/groups/aaa/";
+const ORG_B = "https://www.facebook.com/org_bbb/";
+const GROUP_C = "https://www.facebook.com/groups/ccc/";
 
 function ev(overrides: Partial<AppEvent>): AppEvent {
+  const fbid = overrides.fbid ?? "1001";
   return {
-    fbid: "1001",
+    fbid,
     title: "Jam session",
-    // 2027-06-15 18:00 UTC
     startTs: 1_812_564_000,
     endTs: 1_812_571_200,
     timezone: "Europe/Warsaw",
     location: "Klub Dragon, Poznań",
     city: "Poznań",
     description: null,
-    url: "https://www.facebook.com/events/1001/",
+    url: `https://www.facebook.com/events/${fbid}/`,
     coverUrl: null,
-    source: "grp",
+    source: GROUP_A,
     sourceType: "group",
     attendees: null,
     scrapedAt: 1,
@@ -36,6 +39,13 @@ function ev(overrides: Partial<AppEvent>): AppEvent {
   };
 }
 
+// A fresh Response per call — a Response body can only be read once, so a single
+// shared instance would fail .json() on the second send.
+const okFetch = () =>
+  vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+
 beforeAll(() => migrate());
 afterAll(() => {
   closeDb();
@@ -43,92 +53,118 @@ afterAll(() => {
 });
 
 beforeEach(() => {
-  getDb().exec("DELETE FROM published_events");
+  getDb().exec("DELETE FROM published_links");
+  setPublishers([]); // reset the registry between tests
   vi.restoreAllMocks();
 });
 
-describe("formatEvent", () => {
-  it("includes a hyperlinked title, time and place", () => {
-    const text = formatEvent(ev({}));
-    expect(text).toContain('<a href="https://www.facebook.com/events/1001/">Jam session</a>');
-    expect(text).toContain("📍 Klub Dragon, Poznań");
-    // Rendered in the event's timezone (Warsaw = UTC+2 in June → 20:00–22:00).
-    expect(text).toContain("20:00");
-    expect(text).toContain("22:00");
+describe("TelegramPublisher.matches", () => {
+  it("matches events from its groups and organizers, ignoring trailing slash / case", () => {
+    const pub = new TelegramPublisher({
+      botToken: "t",
+      chatId: "@c",
+      groups: [GROUP_A],
+      organizers: [ORG_B],
+    });
+    expect(pub.matches(ev({ source: GROUP_A }))).toBe(true);
+    expect(pub.matches(ev({ source: ORG_B.toUpperCase() }))).toBe(true); // case-insensitive
+    expect(pub.matches(ev({ source: GROUP_A.replace(/\/$/, "") }))).toBe(true); // no slash
+    expect(pub.matches(ev({ source: GROUP_C }))).toBe(false);
   });
 
-  it("escapes HTML in user-supplied fields", () => {
-    const text = formatEvent(ev({ title: "Rock & <Roll>", url: null }));
-    expect(text).toContain("Rock &amp; &lt;Roll&gt;");
-    expect(text).not.toContain("<Roll>");
-  });
-
-  it("truncates a long description", () => {
-    const text = formatEvent(ev({ description: "x".repeat(1000) }));
-    expect(text).toContain("…");
-    expect(text.length).toBeLessThan(600);
+  it("is disabled without a token, channel, or any sources", () => {
+    expect(new TelegramPublisher({ botToken: "", chatId: "@c", groups: [GROUP_A] }).enabled).toBe(false);
+    expect(new TelegramPublisher({ botToken: "t", chatId: "", groups: [GROUP_A] }).enabled).toBe(false);
+    expect(new TelegramPublisher({ botToken: "t", chatId: "@c", groups: [] }).enabled).toBe(false);
+    expect(new TelegramPublisher({ botToken: "t", chatId: "@c", groups: [GROUP_A] }).enabled).toBe(true);
   });
 });
 
-describe("TelegramPublisher", () => {
-  it("posts a new event and records it as published", async () => {
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+describe("TelegramPublisher.onEvent", () => {
+  it("posts the title + link for a matching event and records it per-channel", async () => {
+    const fetchMock = okFetch();
+    const pub = new TelegramPublisher({
+      botToken: "BOT123",
+      chatId: "@chan",
+      groups: [GROUP_A],
+    });
 
-    const pub = new TelegramPublisher();
-    expect(pub.enabled).toBe(true);
-    pub.onEvent(ev({ fbid: "2001" }));
+    pub.onEvent(ev({ fbid: "2001", source: GROUP_A }));
     await pub.flush();
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toBe("https://api.telegram.org/bot123:TESTTOKEN/sendMessage");
+    expect(String(url)).toBe("https://api.telegram.org/botBOT123/sendMessage");
     const body = JSON.parse((init as RequestInit).body as string);
-    expect(body.chat_id).toBe("@test_channel");
-    expect(body.parse_mode).toBe("HTML");
-    expect(knownPublishedEventIds().has("2001")).toBe(true);
+    expect(body.chat_id).toBe("@chan");
+    expect(body.text).toBe("Jam session\nhttps://www.facebook.com/events/2001/");
+    expect(isLinkPublished("@chan", "2001")).toBe(true);
   });
 
-  it("uses sendPhoto when the event has a cover, with fallback to sendMessage", async () => {
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      // First call (sendPhoto) fails as Telegram rejects the cover URL…
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ ok: false, description: "wrong file" }), { status: 400 }),
-      )
-      // …so it falls back to sendMessage, which succeeds.
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+  it("ignores events from sources it doesn't watch", async () => {
+    const fetchMock = okFetch();
+    const pub = new TelegramPublisher({ botToken: "t", chatId: "@chan", groups: [GROUP_A] });
+    pub.onEvent(ev({ fbid: "2002", source: GROUP_C }));
+    await pub.flush();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 
-    const pub = new TelegramPublisher();
-    pub.onEvent(ev({ fbid: "2002", coverUrl: "https://cdn.fb/cover.jpg" }));
+  it("does not re-post an event already published to that channel", async () => {
+    const fetchMock = okFetch();
+    const pub = new TelegramPublisher({ botToken: "t", chatId: "@chan", groups: [GROUP_A] });
+
+    pub.onEvent(ev({ fbid: "2003", source: GROUP_A }));
+    await pub.flush();
+    pub.onEvent(ev({ fbid: "2003", source: GROUP_A })); // same event again
     await pub.flush();
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(String(fetchMock.mock.calls[0][0])).toContain("/sendPhoto");
-    expect(String(fetchMock.mock.calls[1][0])).toContain("/sendMessage");
-    expect(knownPublishedEventIds().has("2002")).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("does not record (so it retries next crawl) when the send fails outright", async () => {
+  it("leaves the event unrecorded (so it retries) when the send fails", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ ok: false, description: "chat not found" }), { status: 400 }),
     );
-
-    const pub = new TelegramPublisher();
-    pub.onEvent(ev({ fbid: "2003", coverUrl: null }));
+    const pub = new TelegramPublisher({ botToken: "t", chatId: "@chan", groups: [GROUP_A] });
+    pub.onEvent(ev({ fbid: "2004", source: GROUP_A }));
     await pub.flush();
+    expect(isLinkPublished("@chan", "2004")).toBe(false);
+  });
+});
 
-    expect(knownPublishedEventIds().has("2003")).toBe(false);
+describe("publishNewEvent (fan-out)", () => {
+  it("routes each event only to the publishers whose sources match", async () => {
+    const fetchMock = okFetch();
+    setPublishers([
+      new TelegramPublisher({ label: "A", botToken: "t", chatId: "@chanA", groups: [GROUP_A] }),
+      new TelegramPublisher({ label: "B", botToken: "t", chatId: "@chanB", organizers: [ORG_B] }),
+    ]);
+
+    publishNewEvent(ev({ fbid: "3001", source: GROUP_A }));
+    publishNewEvent(ev({ fbid: "3002", source: ORG_B }));
+    publishNewEvent(ev({ fbid: "3003", source: GROUP_C })); // matches neither
+    await flushPublishers();
+
+    const posted = fetchMock.mock.calls.map((c) => {
+      const b = JSON.parse((c[1] as RequestInit).body as string);
+      return `${b.chat_id}:${b.text.split("\n")[1].match(/events\/(\d+)/)![1]}`;
+    });
+    expect(posted.sort()).toEqual(["@chanA:3001", "@chanB:3002"]);
+    expect(isLinkPublished("@chanA", "3001")).toBe(true);
+    expect(isLinkPublished("@chanB", "3002")).toBe(true);
   });
 
-  it("is a no-op when disabled (no token/chat configured)", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch");
-    const pub = new TelegramPublisher({ botToken: "", chatId: "" });
-    expect(pub.enabled).toBe(false);
-    pub.onEvent(ev({ fbid: "2004" }));
-    await pub.flush();
-    expect(fetchMock).not.toHaveBeenCalled();
+  it("delivers a cross-posted event to every channel that watches its source", async () => {
+    const fetchMock = okFetch();
+    setPublishers([
+      new TelegramPublisher({ label: "A", botToken: "t", chatId: "@chanA", groups: [GROUP_A] }),
+      new TelegramPublisher({ label: "A2", botToken: "t", chatId: "@chanA2", groups: [GROUP_A] }),
+    ]);
+    publishNewEvent(ev({ fbid: "3004", source: GROUP_A }));
+    await flushPublishers();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(isLinkPublished("@chanA", "3004")).toBe(true);
+    expect(isLinkPublished("@chanA2", "3004")).toBe(true);
   });
 });

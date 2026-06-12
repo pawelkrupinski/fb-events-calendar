@@ -25,19 +25,10 @@ import {
 } from "../db.js";
 import type { AppEvent, Source } from "../models.js";
 import { FbClient, FbSessionError } from "./fb-client.js";
-import { TelegramPublisher } from "../telegram.js";
+import { publishNewEvent, flushPublishers } from "../telegram.js";
 
 // Re-exported for callers that catch a dead-session crawl (e.g. cron's retry).
 export { FbSessionError };
-
-/**
- * Announces newly-discovered events to the configured Telegram channel as the
- * crawl finds them. A no-op unless TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID are
- * set, so it's safe to wire in unconditionally. It rides the existing crawl —
- * no extra Facebook traffic — and remembers what it posted so re-discovered
- * events aren't announced twice.
- */
-const telegram = new TelegramPublisher();
 
 /**
  * How many sources to scrape at once. Each runs on its own page within the one
@@ -187,11 +178,12 @@ async function scrapeAndStore(
       knownIds: () => new Set([...knownEventIds(), ...knownPastEventIds()]),
       listener: {
         // Events and past-event ids are streamed to their sinks the instant the
-        // client parses them, mid-crawl. Each new event is also handed to the
-        // Telegram publisher (a no-op when publishing isn't configured).
+        // client parses them, mid-crawl. Each new event is also fanned out to
+        // the Telegram publishers, which post the ones from their watched
+        // groups/organizers (a no-op when none are configured).
         onEvent: (ev) => {
           eventSink.push(ev);
-          telegram.onEvent(ev);
+          publishNewEvent(ev);
         },
         onPast: (id) => pastSink.push(id),
         // Stamp each source as just-scraped so the next crawl orders it last. A
@@ -219,7 +211,7 @@ async function scrapeAndStore(
       console.log(`✓ Applied ${orgTagged} organizer tag(s) to events.`);
     // Wait out any queued Telegram posts so a short-lived CLI run doesn't exit
     // before they're sent (best-effort; each post bounds its own request).
-    await telegram.flush();
+    await flushPublishers();
   }
   return total;
 }
