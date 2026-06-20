@@ -595,8 +595,12 @@ document.addEventListener("DOMContentLoaded", () => {
     calendar.createEvents(visible.map(adaptEvent));
   }
 
+  /** When refresh() last ran (epoch ms) — used to throttle focus refetches. */
+  let lastRefreshAt = 0;
+
   /** Fetch the visible range, then draw through the active filters. */
   async function refresh() {
+    lastRefreshAt = Date.now();
     updateTitle();
     const start = calendar.getDateRangeStart().toDate();
     const end = calendar.getDateRangeEnd().toDate();
@@ -664,6 +668,23 @@ document.addEventListener("DOMContentLoaded", () => {
   else buildFilters(() => refresh());
   buildTagFilters(() => refresh());
   buildCityFilters(() => refresh());
+
+  // Keep a left-open tab fresh without adding idle load. The scraper updates
+  // the DB every few hours, so a tab opened earlier would show a stale range
+  // until manually reloaded. Rather than poll on a timer, refetch only when
+  // the tab regains focus (you come back to it later) — so an idle or
+  // backgrounded tab does no work at all. Throttle to once per 30s so rapid
+  // tab-switching can't spam fetches, and skip while a detail popup is open so
+  // the redraw can't close it mid-interaction.
+  const REFRESH_THROTTLE_MS = 30 * 1000;
+  const popupOpen = () =>
+    document.querySelector('[class*="toastui-calendar-popup"]') != null;
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (popupOpen()) return;
+    if (Date.now() - lastRefreshAt < REFRESH_THROTTLE_MS) return;
+    refresh();
+  });
 
   // Collapse/expand a filter panel by toggle/body element ids.
   function wirePanelToggle(toggleId, bodyId) {
