@@ -225,11 +225,18 @@ function cityKey(city) {
     .trim();
 }
 
+/**
+ * Filter token for events with no detectable city — the key of the
+ * "(brak miasta)" chip. Must match NO_CITY_KEY in src/city.ts.
+ */
+const NO_CITY_KEY = "__NO_CITY__";
+
 /** True if the event passes the city filter (none selected = all pass). */
 function matchesCity(ev) {
   if (selectedCities.size === 0) return true;
   const city = ev.extendedProps.city;
-  return city != null && selectedCities.has(cityKey(city));
+  if (city == null || city === "") return selectedCities.has(NO_CITY_KEY);
+  return selectedCities.has(cityKey(city));
 }
 
 /**

@@ -78,13 +78,15 @@ describe("event counts", () => {
 });
 
 describe("cityCounts", () => {
-  it("merges spelling variants and keeps the most-used spelling, nulls excluded", () => {
+  it("merges spelling variants, keeps the most-used spelling, nulls in a trailing (brak) bucket", () => {
     const cities = cityCounts().map((c) => [c.city, c.count]);
-    // Poznań(3) + Poznan(1) fold to one entry labelled with the common spelling.
+    // Poznań(3) + Poznan(1) fold to one entry labelled with the common spelling;
+    // the two city-less events fall into the trailing "(brak miasta)" bucket.
     expect(cities).toEqual([
       ["Poznań", 4],
       ["Kraków", 1],
       ["Warszawa", 1],
+      ["(brak miasta)", 2],
     ]);
   });
 });

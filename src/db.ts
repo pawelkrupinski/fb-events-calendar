@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { config, loadWatchlist } from "./config.js";
-import { cityKey, extractCity } from "./city.js";
+import { cityKey, extractCity, NO_CITY_KEY } from "./city.js";
 import {
   type AppEvent,
   type EventRow,
@@ -935,7 +935,7 @@ export function cityCounts(): Array<{ city: string; key: string; count: number }
     entry.labels.set(city, (entry.labels.get(city) ?? 0) + count);
     merged.set(key, entry);
   }
-  return [...merged.values()]
+  const cities = [...merged.values()]
     .map((e) => {
       const city = [...e.labels.entries()].sort(
         (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
@@ -943,6 +943,16 @@ export function cityCounts(): Array<{ city: string; key: string; count: number }
       return { city, key: e.key, count: e.count };
     })
     .sort((a, b) => b.count - a.count || a.city.localeCompare(b.city));
+
+  // Events whose location yields no city (Google-Maps links, online, junk) get
+  // a trailing "(brak miasta)" chip so they can still be included when filtering.
+  const noCity = d
+    .prepare(`SELECT COUNT(*) AS count FROM events WHERE city IS NULL OR city = ''`)
+    .get() as unknown as { count: number };
+  if (noCity.count > 0) {
+    cities.push({ city: "(brak miasta)", key: NO_CITY_KEY, count: noCity.count });
+  }
+  return cities;
 }
 
 /** Distinct tags currently in use, each with its event count, most-used first. */

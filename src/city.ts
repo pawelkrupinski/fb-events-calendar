@@ -27,6 +27,14 @@ export function cityKey(city: string): string {
   return fold(city);
 }
 
+/**
+ * Filter token for events with no detectable city (a Google-Maps-link location,
+ * online events, junk addresses). It's the key of the calendar's "(brak miasta)"
+ * chip so those events can still be included in a city-filtered view. The
+ * uppercase can't collide with a real {@link cityKey}, which `fold` lowercases.
+ */
+export const NO_CITY_KEY = "__NO_CITY__";
+
 // Trailing-country segments we drop before reading the city. Folded keys.
 const COUNTRY_KEYS = new Set([
   "polska",
