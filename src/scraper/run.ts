@@ -11,6 +11,7 @@ import {
   purgeSourcesNotIn,
   knownEventIds,
   knownPastEventIds,
+  rescheduleCandidateIds,
   recordPastEvents,
   activeSources,
   listSources,
@@ -176,6 +177,10 @@ async function scrapeAndStore(
       // Skip re-fetching events we already have, plus ones we previously fetched
       // and found already over — both are wasted detail-page loads.
       knownIds: () => new Set([...knownEventIds(), ...knownPastEventIds()]),
+      // …but re-fetch the handful whose stored date just passed yet are still
+      // listed: those are reschedule suspects, and skipping them would freeze
+      // them on their old (now-past) date forever. See rescheduleCandidateIds.
+      refetchIds: () => rescheduleCandidateIds(nowTs),
       listener: {
         // Events and past-event ids are streamed to their sinks the instant the
         // client parses them, mid-crawl. Each new event is also fanned out to

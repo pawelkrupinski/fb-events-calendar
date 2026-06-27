@@ -734,6 +734,7 @@ export async function scrapeSource(
   sourceType: SourceType,
   nowTs: number,
   knownIds: Set<string> = new Set(),
+  refetchIds: Set<string> = new Set(),
   onPast: (id: string) => void = () => {},
   onEvent: (ev: AppEvent) => void = () => {},
 ): Promise<SourceResult> {
@@ -786,13 +787,20 @@ export async function scrapeSource(
 
     // Skip events already stored — we have their details, so there's no need
     // to re-visit the (expensive, throttle-prone) detail page. Fetch every
-    // genuinely new event (no per-source cap).
-    const knownCount = stubs.filter((s) => knownIds.has(s.id)).length;
+    // genuinely new event (no per-source cap). Exception: a known event flagged
+    // for re-fetch (its stored date just passed, yet it's still listed here) is
+    // a reschedule suspect — re-visit it so a pushed-back date gets picked up.
+    const refetch = stubs.filter((s) => knownIds.has(s.id) && refetchIds.has(s.id));
+    const knownCount = stubs.filter(
+      (s) => knownIds.has(s.id) && !refetchIds.has(s.id),
+    ).length;
     if (knownCount > 0) errors.push(`${knownCount} already known (skipped)`);
-    const fresh = stubs.filter((s) => !knownIds.has(s.id));
+    if (refetch.length > 0)
+      errors.push(`${refetch.length} re-fetched (stored date passed, still listed)`);
+    const fresh = stubs.filter((s) => !knownIds.has(s.id) || refetchIds.has(s.id));
     logStep(
       tag,
-      `${stubs.length} link(s) found, ${knownCount} known → fetching ${fresh.length} new event(s)`,
+      `${stubs.length} link(s) found, ${knownCount} known → fetching ${fresh.length} new/refetch event(s)`,
     );
 
     let consecutiveFails = 0;

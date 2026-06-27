@@ -95,6 +95,12 @@ export interface FbCrawlListener {
 export interface FbCrawlInput {
   channels?: ChannelSource;
   knownIds?: KnownIdsSource;
+  /**
+   * Subset of {@link knownIds} to re-fetch anyway (overriding the skip): events
+   * we recorded as over but that may have been rescheduled. See
+   * `rescheduleCandidateIds`.
+   */
+  refetchIds?: KnownIdsSource;
   listener?: FbCrawlListener;
   /** Reference time for past/upcoming classification (epoch s). Defaults to now. */
   nowTs?: number;
@@ -198,6 +204,7 @@ export class FbClient {
     const listener = input.listener ?? this.listener;
     const channels = await this.resolveChannels(input.channels ?? this.channels());
     const known = await this.resolveKnown(input.knownIds ?? this.knownIds);
+    const refetch = await this.resolveKnown(input.refetchIds);
 
     listener?.onCrawlStart?.(channels, nowTs);
 
@@ -240,6 +247,7 @@ export class FbClient {
             ch.type,
             nowTs,
             known,
+            refetch,
             (id) => {
               pastCount++;
               listener?.onPast?.(id);

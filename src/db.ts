@@ -543,6 +543,33 @@ export function knownPastEventIds(): Set<string> {
 }
 
 /**
+ * fbids of stored events whose date has *just* passed (within `lookbackDays`).
+ * These are reschedule suspects: an event we recorded as over but that Facebook
+ * still surfaces as a live link almost certainly had its date pushed back by the
+ * organizer. The scraper unions this with — and lets it override — the
+ * "already known, skip" set, so such an event is re-fetched and its new date
+ * picked up. Bounded to a recent window so genuinely-finished events that linger
+ * in the table (before purge) aren't re-fetched on every crawl forever; an event
+ * that truly happened drops out of the group's listing, so the bound only caps
+ * the rare feed-resurfacing case.
+ */
+export function rescheduleCandidateIds(
+  nowTs: number,
+  lookbackDays = 30,
+): Set<string> {
+  const d = getDb();
+  const floor = nowTs - lookbackDays * 24 * 60 * 60;
+  const rows = d
+    .prepare(
+      `SELECT fbid FROM events
+       WHERE COALESCE(end_ts, start_ts) < :nowTs
+         AND COALESCE(end_ts, start_ts) >= :floor`,
+    )
+    .all({ nowTs, floor }) as unknown as Array<{ fbid: string }>;
+  return new Set(rows.map((r) => r.fbid));
+}
+
+/**
  * Remember `ids` as past events so future runs skip them. INSERT OR IGNORE, so
  * re-recording an already-known id is a no-op. Returns rows newly inserted.
  */
