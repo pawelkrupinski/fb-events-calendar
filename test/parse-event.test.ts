@@ -4,6 +4,7 @@ import {
   parseOrganizers,
   parseOccurrences,
   expandEventDates,
+  canonicalEventId,
   eventsUrl,
   type EventStub,
 } from "../src/scraper/facebook.js";
@@ -217,6 +218,34 @@ describe("parseOccurrences / expandEventDates (multi-date events)", () => {
     const html = `{"start_timestamp":1700000000}`;
     const primary = parseEventPage(html, "T", stub, "src", "group", 1)!;
     expect(expandEventDates(primary, html).map((r) => r.fbid)).toEqual(["123"]);
+  });
+});
+
+describe("canonicalEventId", () => {
+  it("reads the id from an ordinary event URL", () => {
+    expect(canonicalEventId("https://www.facebook.com/events/2050386932189246/")).toBe(
+      "2050386932189246",
+    );
+  });
+
+  it("prefers the occurrence over the series root in a two-segment URL", () => {
+    // /events/<root>/<occurrence>/ — the root redirects here, and it's the
+    // occurrence that is the real, dated event.
+    expect(
+      canonicalEventId("https://www.facebook.com/events/2050386918855914/2140744499820155/"),
+    ).toBe("2140744499820155");
+  });
+
+  it("ignores query strings", () => {
+    expect(
+      canonicalEventId(
+        "https://www.facebook.com/events/2050386918855914/2050386942189245/?active_tab=about",
+      ),
+    ).toBe("2050386942189245");
+  });
+
+  it("returns null for a URL with no event id", () => {
+    expect(canonicalEventId("https://www.facebook.com/groups/123/")).toBeNull();
   });
 });
 

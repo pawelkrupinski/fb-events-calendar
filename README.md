@@ -127,6 +127,7 @@ to disable and scrape manually instead.
 | `npm run dev`     | Run the web server with live reload (`tsx watch`)|
 | `npm run scrape`  | One-shot scrape of the whole watchlist           |
 | `npm run sync`    | Incremental: scrape only newly-added sources, purge dropped ones |
+| `npm run refresh` | Re-check stored events for changed/deleted/new dates (see below) |
 | `npm run migrate` | Create the SQLite schema                         |
 | `npm run build`   | Type-check and compile to `dist/`                |
 | `npm start`       | Run the compiled server from `dist/`             |
@@ -145,6 +146,43 @@ cron (in web process)  ──▶  re-scrape on a schedule
 
 Events are upserted by Facebook event id, so re-scrapes refresh existing rows
 and the archive keeps past events.
+
+### Keeping stored events up to date
+
+A crawl skips the detail page of any event it already has — that's what keeps
+repeat runs cheap. The cost is that nothing an organizer changes *after* we
+first store an event can reach us: a moved date, a cancelled occurrence, or a
+new date added to a recurring series. Left alone, a recurring event freezes on
+whatever dates it had the day it was first seen.
+
+So every scheduled crawl ends with a **freshness pass** that re-opens a bounded,
+prioritized slice of stored events and reconciles what it finds:
+
+- **Date changed** → the row is updated in place.
+- **New occurrence** of a recurring series → stored. Facebook only exposes a
+  series' other dates on an event's own page (`comet_neighboring_siblings`),
+  so re-opening the page is the *only* way to discover dates added later.
+- **Occurrence deleted** → removed, but only after two consecutive re-checks
+  agree it's gone. A throttled page looks exactly like a deleted one, and
+  wrongly deleting a live event is worse than carrying a dead row for one crawl.
+- **Series-root id** → folded away. `/events/<root>/` redirects to whichever
+  occurrence is next, so a row stored under a root shows a date that silently
+  changes out from under it; rows are always keyed by the id Facebook actually
+  serves.
+
+Which events get re-checked is a budget by lead time — imminent events are
+verified often, distant ones rarely, and when the batch is saturated the
+imminent ones win:
+
+| Event starts within | Re-checked if not verified for |
+| ------------------- | ------------------------------ |
+| 2 days              | 6 hours                        |
+| 7 days              | 24 hours                       |
+| 30 days             | 3 days                         |
+| later               | 14 days                        |
+
+Run it on demand with `npm run refresh`, or against specific events with
+`npx tsx src/scraper/run.ts --refresh <fbid> [<fbid>…]`.
 
 ## Notes
 

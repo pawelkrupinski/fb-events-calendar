@@ -56,6 +56,7 @@ const KIND = {
   sync: { label: "Synchronizacja", title: "nowe źródła" },
   "organizer-fetch": { label: "Organizator", title: "—" },
   "group-fetch": { label: "Grupa", title: "—" },
+  refresh: { label: "Odświeżanie", title: "ponowne sprawdzenie zapisanych wydarzeń" },
 };
 
 function statusText(run) {

@@ -14,6 +14,7 @@
     "migrate": "tsx src/scraper/migrate.ts",
     "scrape": "tsx src/scraper/run.ts",
     "sync": "tsx src/scraper/run.ts --sync",
+    "refresh": "tsx src/scraper/run.ts --refresh",
     "fb:login": "tsx src/scraper/refresh-session.ts --login",
     "fb:refresh": "tsx src/scraper/refresh-session.ts",
     "groups:list": "tsx src/scraper/list-groups.ts",

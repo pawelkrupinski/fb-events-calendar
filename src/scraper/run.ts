@@ -18,6 +18,12 @@ import {
   applyTagsToSource,
   applyAllOrganizerTags,
   sourcesByStaleness,
+  refreshDueRefs,
+  refsForIds,
+  markEventChecked,
+  markEventMissed,
+  deleteEventIfMissing,
+  foldAliasEvent,
   markSourceScraped,
   startScrapeRun,
   finishScrapeRun,
@@ -25,7 +31,7 @@ import {
   type ScrapeRunKind,
 } from "../db.js";
 import type { AppEvent, Source } from "../models.js";
-import { FbClient, FbSessionError } from "./fb-client.js";
+import { FbClient, FbSessionError, type RefreshResult } from "./fb-client.js";
 import { publishNewEvent, flushPublishers } from "../telegram.js";
 
 // Re-exported for callers that catch a dead-session crawl (e.g. cron's retry).
@@ -138,6 +144,100 @@ class BatchSink<T> {
 }
 
 /**
+ * How many stored events one crawl re-checks for changes. Each is an extra
+ * detail-page load on top of the crawl itself, so this is the knob that trades
+ * calendar accuracy against Facebook request volume (and ban risk).
+ *
+ * Sized against demand rather than picked round: with the default 6-hourly
+ * cron (4 crawls/day) and the tiers in `refreshDueRefs`, a calendar of ~200
+ * upcoming events needs roughly 150 re-checks a day — dominated by the
+ * <2-days tier, which comes due every crawl. 60 per crawl leaves comfortable
+ * headroom as the calendar grows; if demand ever outruns it the tier-first
+ * ordering degrades gracefully, delaying distant events rather than imminent
+ * ones.
+ */
+const REFRESH_BATCH = 60;
+
+/**
+ * Delete a stored event only after this many consecutive re-checks found no
+ * event at its id. One reading isn't enough: a throttled page is stripped of
+ * event data exactly like a deleted one, and wrongly deleting a real event is
+ * far worse than carrying a dead row for one more crawl.
+ */
+const MISS_THRESHOLD = 2;
+
+/**
+ * Apply the freshness pass's verdicts to the DB.
+ *
+ * Called after the event sink has flushed, so every occurrence the re-check
+ * discovered (updated dates, brand-new dates of a recurring series) is already
+ * stored — this function only handles the parts that need the whole batch or
+ * that remove rows.
+ *
+ * The batch-level guard matters: if EVERY verdict came back gone/error we're
+ * almost certainly looking at throttling or a session that died mid-crawl, not
+ * at a group whose entire calendar was deleted. In that case we record nothing
+ * and let the next crawl decide.
+ */
+function reconcileRefresh(results: RefreshResult[], nowTs: number): void {
+  if (results.length === 0) return;
+  const conclusive = results.filter((r) => r.status === "ok" || r.status === "alias");
+  if (conclusive.length === 0 && results.length >= 3) {
+    console.warn(
+      `⚠ Freshness re-check: all ${results.length} event(s) came back empty — ` +
+        "treating as throttling, not deleting anything.",
+    );
+    return;
+  }
+
+  let removed = 0;
+  let folded = 0;
+  let suspect = 0;
+  for (const res of results) {
+    switch (res.status) {
+      case "ok":
+        // The upsert already stamped checked_at for any row it wrote; this
+        // covers the case where the event's own date is now in the past, so no
+        // upcoming row was written for it.
+        markEventChecked(res.fbid, nowTs);
+        break;
+      case "alias":
+        // Facebook resolved this id to a different event — it's a series root,
+        // never a real occurrence. The occurrence rows are already stored, so
+        // retire the alias (folding its tags into the canonical row).
+        if (res.canonicalId && foldAliasEvent(res.fbid, res.canonicalId)) {
+          folded++;
+          console.log(
+            `  ↳ ${res.fbid} is an alias of ${res.canonicalId} — folded (series root).`,
+          );
+        }
+        break;
+      case "gone": {
+        const misses = markEventMissed(res.fbid, nowTs);
+        if (deleteEventIfMissing(res.fbid, MISS_THRESHOLD)) {
+          removed++;
+          console.log(`  ↳ ${res.fbid} no longer exists on Facebook — removed.`);
+        } else {
+          suspect++;
+          console.log(
+            `  ↳ ${res.fbid} not found (miss ${misses}/${MISS_THRESHOLD}) — kept for now.`,
+          );
+        }
+        break;
+      }
+      case "error":
+        // Tells us nothing about the event; leave checked_at alone so it stays
+        // due and gets retried on the next crawl.
+        break;
+    }
+  }
+  console.log(
+    `✓ Freshness re-check: ${results.length} checked, ${folded} alias(es) folded, ` +
+      `${removed} removed, ${suspect} suspect.`,
+  );
+}
+
+/**
  * Crawl the given sources via {@link fbClient} and upsert their events. Returns
  * events upserted.
  *
@@ -155,6 +255,7 @@ class BatchSink<T> {
 async function scrapeAndStore(
   sources: Source[],
   runId?: number,
+  refreshFresh = false,
 ): Promise<number> {
   const nowTs = Math.floor(Date.now() / 1000);
   // Visit stalest sources first so coverage stays fair when a crawl is cut short
@@ -169,6 +270,10 @@ async function scrapeAndStore(
     recordPastEvents(batch, nowTs),
   );
   let total = 0;
+  // Verdicts from the freshness pass. Collected rather than applied inline
+  // because the delete decisions need to weigh the batch as a whole (see
+  // reconcileRefresh) and must run after the event sink has flushed.
+  const refreshResults: RefreshResult[] = [];
 
   try {
     await fbClient.crawlOnce({
@@ -181,6 +286,10 @@ async function scrapeAndStore(
       // listed: those are reschedule suspects, and skipping them would freeze
       // them on their old (now-past) date forever. See rescheduleCandidateIds.
       refetchIds: () => rescheduleCandidateIds(nowTs),
+      // Re-visit a prioritized slice of events we already hold. Only a full
+      // crawl does this: an on-demand or sync run is about a specific source,
+      // and shouldn't spend its request budget re-checking unrelated events.
+      refreshRefs: refreshFresh ? () => refreshDueRefs(nowTs, REFRESH_BATCH) : [],
       listener: {
         // Events and past-event ids are streamed to their sinks the instant the
         // client parses them, mid-crawl. Each new event is also fanned out to
@@ -191,6 +300,20 @@ async function scrapeAndStore(
           publishNewEvent(ev);
         },
         onPast: (id) => pastSink.push(id),
+        // A re-check's occurrences go through the same sinks as a fresh crawl's,
+        // so corrected dates and newly-discovered dates of a recurring series
+        // are persisted identically. Only occurrences that are still upcoming
+        // become rows; a past one is stored ONLY if we already hold that row,
+        // so an event whose date moved backwards gets corrected rather than
+        // frozen, while past siblings never enter the calendar as new rows.
+        onRefresh: (res) => {
+          refreshResults.push(res);
+          const past = new Set(res.pastIds);
+          for (const ev of res.events) {
+            if (!past.has(ev.fbid) || ev.fbid === res.fbid) eventSink.push(ev);
+          }
+          for (const id of res.pastIds) pastSink.push(id);
+        },
         // Stamp each source as just-scraped so the next crawl orders it last. A
         // fresh per-source timestamp keeps ordering fair within a crawl too:
         // sources finished earlier read as staler than ones finished later.
@@ -203,6 +326,9 @@ async function scrapeAndStore(
     // sink's running total is this function's return value.
     total = await eventSink.close();
     await pastSink.close();
+    // Every occurrence the re-check found is now stored, so it's safe to apply
+    // the verdicts that remove rows (alias folds merge into the canonical row).
+    reconcileRefresh(refreshResults, nowTs);
     // Now that every scraped event is persisted, materialize each source's
     // default tags onto its events (union; new events inherit the group's tags).
     let tagged = 0;
@@ -231,6 +357,7 @@ async function recordedScrape(
   kind: ScrapeRunKind,
   label: string | null,
   sources: Source[],
+  refreshFresh = false,
 ): Promise<number> {
   // For a single-source fetch (group or organizer) link the label to its URL.
   const labelUrl =
@@ -239,7 +366,7 @@ async function recordedScrape(
       : null;
   const runId = startScrapeRun(kind, label, nowSec(), labelUrl);
   try {
-    const n = await scrapeAndStore(sources, runId);
+    const n = await scrapeAndStore(sources, runId, refreshFresh);
     finishScrapeRun(runId, "ok", nowSec(), n, null);
     return n;
   } catch (err) {
@@ -271,7 +398,9 @@ export async function runScrape(): Promise<number> {
   if (purged > 0) console.log(`✓ Purged ${purged} event(s) from dropped sources.`);
 
   console.log(`Scraping ${sources.length} source(s)…`);
-  const n = await recordedScrape("cron", null, sources);
+  // Only the full scheduled crawl runs the freshness re-check — it's the one
+  // that owns the whole calendar and runs on a predictable cadence.
+  const n = await recordedScrape("cron", null, sources, true);
   console.log(`✓ Upserted ${n} event(s). Total in DB: ${countEvents()}.`);
   return n;
 }
@@ -338,6 +467,67 @@ export async function scrapeSourcesOnce(
 }
 
 /**
+ * Run ONLY the freshness re-check, without crawling any source. Backs
+ * `npm run refresh` and is handy right after noticing a wrong date: the pass
+ * normally rides along with the scheduled crawl, but this lets it run now.
+ *
+ * `ids` re-checks exactly those events (ignoring the due-by-tier policy) —
+ * useful for a specific event someone reports as wrong. Omit it to take the
+ * next `limit` events the policy says are due.
+ */
+export async function refreshStoredEvents(
+  limit = REFRESH_BATCH,
+  ids?: string[],
+): Promise<number> {
+  migrate();
+  const nowTs = nowSec();
+  const refs = ids?.length ? refsForIds(ids) : refreshDueRefs(nowTs, limit);
+  if (refs.length === 0) {
+    console.log("Nothing due for a freshness re-check.");
+    return 0;
+  }
+
+  const runId = startScrapeRun("refresh", `${refs.length} wydarzeń`, nowTs, null);
+  const results: RefreshResult[] = [];
+  const eventSink = new BatchSink<AppEvent>("events", (batch) => {
+    addRunEvents(runId, batch);
+    return upsertEvents(batch);
+  });
+  const pastSink = new BatchSink<string>("past", (batch) =>
+    recordPastEvents(batch, nowTs),
+  );
+  let stored = 0;
+  try {
+    await fbClient.crawlOnce({
+      channels: [],
+      nowTs,
+      refreshRefs: refs,
+      listener: {
+        onRefresh: (res) => {
+          results.push(res);
+          const past = new Set(res.pastIds);
+          for (const ev of res.events) {
+            if (!past.has(ev.fbid) || ev.fbid === res.fbid) eventSink.push(ev);
+          }
+          for (const id of res.pastIds) pastSink.push(id);
+        },
+      },
+    });
+    finishScrapeRun(runId, "ok", nowSec(), 0, null);
+  } catch (err) {
+    finishScrapeRun(runId, "error", nowSec(), 0, (err as Error)?.message ?? String(err));
+    throw err;
+  } finally {
+    stored = await eventSink.close();
+    await pastSink.close();
+    reconcileRefresh(results, nowTs);
+    await flushPublishers();
+  }
+  console.log(`✓ Re-checked ${refs.length} event(s); ${stored} row(s) written.`);
+  return stored;
+}
+
+/**
  * Single-run lock so two scrape processes can never run concurrently (which
  * would double Facebook request volume and raise ban risk). The lock lives next
  * to the DB and stores the owning PID; a stale lock from a dead process is
@@ -367,12 +557,16 @@ export function acquireLock(): string {
   return lockPath;
 }
 
-// CLI entrypoint. `--sync` does the incremental add/purge; default = full scrape.
+// CLI entrypoint. `--sync` does the incremental add/purge, `--refresh [ids…]`
+// runs only the freshness re-check; default = full scrape.
 const isMain =
   process.argv[1] != null &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   const sync = process.argv.includes("--sync");
+  const refresh = process.argv.includes("--refresh");
+  // Anything after --refresh that looks like an fbid re-checks just that event.
+  const refreshIds = process.argv.slice(2).filter((a) => /^\d{6,}$/.test(a));
   let lockPath: string;
   try {
     lockPath = acquireLock();
@@ -387,7 +581,12 @@ if (isMain) {
       /* ignore */
     }
   };
-  (sync ? syncWatchlist() : runScrape())
+  const job = refresh
+    ? refreshStoredEvents(REFRESH_BATCH, refreshIds)
+    : sync
+      ? syncWatchlist()
+      : runScrape();
+  job
     .then(() => {
       release();
       closeDb();

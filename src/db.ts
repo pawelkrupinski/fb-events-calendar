@@ -11,6 +11,7 @@ import {
   type PublisherRow,
   type Source,
   type SourceRow,
+  type SourceType,
   fromRow,
   publisherFromRow,
   sourceFromRow,
@@ -195,6 +196,17 @@ export function migrate(): void {
     "ignored INTEGER NOT NULL DEFAULT 0",
   );
   addColumnIfMissing(d, "scrape_runs", "label_url", "label_url TEXT");
+  // Freshness bookkeeping for the re-check pass (see refreshDueRefs). Kept off
+  // AppEvent deliberately — these describe our verification of a row, not the
+  // event itself. `checked_at` is NULL on rows that predate the pass; the query
+  // falls back to scraped_at for those.
+  addColumnIfMissing(d, "events", "checked_at", "checked_at INTEGER");
+  addColumnIfMissing(
+    d,
+    "events",
+    "refresh_misses",
+    "refresh_misses INTEGER NOT NULL DEFAULT 0",
+  );
   backfillCities();
   dedupeStoredEvents();
   seedSources();
@@ -369,10 +381,12 @@ export function upsertEvents(events: AppEvent[]): number {
   const stmt = d.prepare(`
     INSERT INTO events (
       fbid, title, start_ts, end_ts, timezone, location, city, description,
-      url, cover_url, source, source_type, attendees, scraped_at
+      url, cover_url, source, source_type, attendees, scraped_at,
+      checked_at, refresh_misses
     ) VALUES (
       :fbid, :title, :start_ts, :end_ts, :timezone, :location, :city, :description,
-      :url, :cover_url, :source, :source_type, :attendees, :scraped_at
+      :url, :cover_url, :source, :source_type, :attendees, :scraped_at,
+      :scraped_at, 0
     )
     ON CONFLICT(fbid) DO UPDATE SET
       title=excluded.title,
@@ -387,7 +401,11 @@ export function upsertEvents(events: AppEvent[]): number {
       source=excluded.source,
       source_type=excluded.source_type,
       attendees=excluded.attendees,
-      scraped_at=excluded.scraped_at
+      scraped_at=excluded.scraped_at,
+      -- A successful fetch is also a successful freshness check: stamp it and
+      -- clear any accumulated "looks gone" misses.
+      checked_at=excluded.scraped_at,
+      refresh_misses=0
   `);
   const orgStmt = d.prepare(
     `INSERT INTO organizers (id, name, url, created_at)
@@ -567,6 +585,232 @@ export function rescheduleCandidateIds(
     )
     .all({ nowTs, floor }) as unknown as Array<{ fbid: string }>;
   return new Set(rows.map((r) => r.fbid));
+}
+
+// ── Freshness re-check ───────────────────────────────────────────────────────
+
+/**
+ * Enough of a stored event for the scraper to re-visit its page and put the
+ * result back under the right source. Deliberately not a full AppEvent — the
+ * re-check re-reads every other field off Facebook anyway.
+ */
+export interface StoredEventRef {
+  fbid: string;
+  title: string;
+  startTs: number;
+  source: string;
+  sourceType: SourceType;
+}
+
+/**
+ * How stale an upcoming event may get before we re-visit its page, by how soon
+ * it starts. Imminent events are re-checked far more often than distant ones:
+ * a date/venue change matters most (and is most likely to have just happened)
+ * in the last days before an event, while something three months out can drift
+ * for a fortnight without anyone being misled.
+ *
+ * Tuple order matters — first matching window wins.
+ */
+const REFRESH_TIERS: Array<{ withinDays: number; maxAgeHours: number }> = [
+  { withinDays: 2, maxAgeHours: 6 },
+  { withinDays: 7, maxAgeHours: 24 },
+  { withinDays: 30, maxAgeHours: 72 },
+  { withinDays: Infinity, maxAgeHours: 24 * 14 },
+];
+
+/**
+ * Upcoming stored events that are due a freshness re-check, most-overdue first
+ * and capped at `limit`.
+ *
+ * This is the answer to the failure this pass exists for: once an event is
+ * stored, the ordinary crawl skips its detail page forever (see
+ * `knownEventIds`), so an organizer moving the date, deleting an occurrence, or
+ * adding new dates to a recurring series never reaches us. Re-visiting a
+ * bounded, prioritized slice of stored events each crawl keeps them honest
+ * without materially raising our Facebook request volume.
+ *
+ * "Due" = the row hasn't been verified within the {@link REFRESH_TIERS} budget
+ * for its lead time.
+ *
+ * Ordering is by TIER first, then by how overdue the row is within that tier.
+ * Sorting purely on how overdue each row is would be perverse under saturation:
+ * overdue-ness is measured in seconds, so a distant event neglected for a month
+ * (16 days past its 14-day budget) would outrank an event happening tomorrow
+ * that's 12h past its 6h budget — starving exactly the events where a wrong
+ * date does damage. Tier-first means imminent events are always served first,
+ * and only leftover budget goes to the long tail.
+ */
+export function refreshDueRefs(nowTs: number, limit = 40): StoredEventRef[] {
+  const d = getDb();
+  // Build the tier ladder as a CASE so the whole policy runs in one query. Arms
+  // are emitted in REFRESH_TIERS order and SQL takes the first match, so the
+  // ladder reads exactly as the table declares it; the open-ended final tier
+  // becomes the ELSE.
+  const finite = REFRESH_TIERS.filter((t) => Number.isFinite(t.withinDays));
+  const fallback = (REFRESH_TIERS.find((t) => !Number.isFinite(t.withinDays)) ??
+    REFRESH_TIERS[REFRESH_TIERS.length - 1]).maxAgeHours * 3600;
+  const budget =
+    `CASE ${finite
+      .map(
+        (t) =>
+          `WHEN (start_ts - :nowTs) < ${t.withinDays * 86400} THEN ${t.maxAgeHours * 3600}`,
+      )
+      .join(" ")} ELSE ${fallback} END`;
+  const rows = d
+    .prepare(
+      `SELECT * FROM (
+         SELECT fbid, title, start_ts, source, source_type,
+                ${budget} AS tier_budget,
+                (:nowTs - COALESCE(checked_at, scraped_at)) - ${budget} AS overdue_by
+         FROM events
+         WHERE COALESCE(end_ts, start_ts) >= :nowTs
+       )
+       WHERE overdue_by >= 0
+       ORDER BY tier_budget ASC, overdue_by DESC
+       LIMIT :limit`,
+    )
+    .all({ nowTs, limit }) as unknown as Array<{
+    fbid: string;
+    title: string;
+    start_ts: number;
+    source: string;
+    source_type: SourceType;
+  }>;
+  return rows.map((r) => ({
+    fbid: r.fbid,
+    title: r.title,
+    startTs: r.start_ts,
+    source: r.source,
+    sourceType: r.source_type,
+  }));
+}
+
+/**
+ * Refs for specific stored events, whatever their freshness. Backs re-checking
+ * one event someone has reported as wrong, bypassing the due-by-tier policy.
+ * Unknown ids are silently skipped.
+ */
+export function refsForIds(ids: string[]): StoredEventRef[] {
+  if (ids.length === 0) return [];
+  const d = getDb();
+  const placeholders = ids.map((_, i) => `:f${i}`).join(", ");
+  const params: Record<string, string> = {};
+  ids.forEach((id, i) => (params[`f${i}`] = id));
+  const rows = d
+    .prepare(
+      `SELECT fbid, title, start_ts, source, source_type FROM events
+       WHERE fbid IN (${placeholders})`,
+    )
+    .all(params) as unknown as Array<{
+    fbid: string;
+    title: string;
+    start_ts: number;
+    source: string;
+    source_type: SourceType;
+  }>;
+  return rows.map((r) => ({
+    fbid: r.fbid,
+    title: r.title,
+    startTs: r.start_ts,
+    source: r.source,
+    sourceType: r.source_type,
+  }));
+}
+
+/**
+ * Stamp `fbid` as verified-present right now and clear its miss counter.
+ * Used when a re-check reached the page but produced no event rows of its own
+ * (an upsert already does this for rows it writes).
+ */
+export function markEventChecked(fbid: string, checkedAt: number): void {
+  getDb()
+    .prepare(
+      `UPDATE events SET checked_at = :checkedAt, refresh_misses = 0
+       WHERE fbid = :fbid`,
+    )
+    .run({ fbid, checkedAt });
+}
+
+/**
+ * Record that a re-check found no event at `fbid`, returning the new
+ * consecutive-miss count. Deliberately does NOT delete: a stripped page is also
+ * what Facebook throttling looks like, so the caller waits for corroboration
+ * (see {@link deleteEventIfMissing}) rather than trusting one bad reading.
+ */
+export function markEventMissed(fbid: string, checkedAt: number): number {
+  const d = getDb();
+  d.prepare(
+    `UPDATE events
+     SET checked_at = :checkedAt, refresh_misses = refresh_misses + 1
+     WHERE fbid = :fbid`,
+  ).run({ fbid, checkedAt });
+  const row = d
+    .prepare(`SELECT refresh_misses AS n FROM events WHERE fbid = :fbid`)
+    .get({ fbid }) as { n: number } | undefined;
+  return row?.n ?? 0;
+}
+
+/**
+ * Drop `fbid` once it has gone missing `threshold` re-checks in a row — i.e.
+ * Facebook has independently told us more than once that the event no longer
+ * exists. Returns whether the row was removed.
+ */
+export function deleteEventIfMissing(fbid: string, threshold = 2): boolean {
+  const d = getDb();
+  const row = d
+    .prepare(`SELECT refresh_misses AS n FROM events WHERE fbid = :fbid`)
+    .get({ fbid }) as { n: number } | undefined;
+  if (!row || row.n < threshold) return false;
+  d.exec("BEGIN");
+  try {
+    d.prepare(`DELETE FROM event_tags WHERE fbid = :fbid`).run({ fbid });
+    d.prepare(`DELETE FROM event_organizers WHERE fbid = :fbid`).run({ fbid });
+    d.prepare(`DELETE FROM events WHERE fbid = :fbid`).run({ fbid });
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+  return true;
+}
+
+/**
+ * Retire `aliasId` — an fbid that Facebook resolves to a different event, which
+ * is how a recurring series' ROOT id behaves: `/events/<root>/` redirects to
+ * whichever occurrence is next, so a row stored under the root shows a date
+ * that silently changes out from under it and duplicates the real occurrence.
+ *
+ * Unlike a missing event this needs no corroboration — the redirect target is
+ * unambiguous. Any tags/organizers on the alias are folded into `canonicalId`
+ * when we hold that row, so a hand-tagged alias doesn't lose its tags. Returns
+ * whether a row was removed.
+ */
+export function foldAliasEvent(aliasId: string, canonicalId: string): boolean {
+  const d = getDb();
+  const exists = d
+    .prepare(`SELECT 1 FROM events WHERE fbid = :fbid`)
+    .get({ fbid: aliasId });
+  if (!exists) return false;
+  const haveCanonical =
+    d.prepare(`SELECT 1 FROM events WHERE fbid = :fbid`).get({ fbid: canonicalId }) !==
+    undefined;
+  d.exec("BEGIN");
+  try {
+    if (haveCanonical) {
+      mergeTwinInto(d, canonicalId, aliasId);
+    } else {
+      d.prepare(`DELETE FROM event_tags WHERE fbid = :fbid`).run({ fbid: aliasId });
+      d.prepare(`DELETE FROM event_organizers WHERE fbid = :fbid`).run({
+        fbid: aliasId,
+      });
+      d.prepare(`DELETE FROM events WHERE fbid = :fbid`).run({ fbid: aliasId });
+    }
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+  return true;
 }
 
 /**
@@ -1331,7 +1575,12 @@ export function persistEventOrganizers(
 
 // ── Scrape run stats ─────────────────────────────────────────────────────────
 
-export type ScrapeRunKind = "cron" | "sync" | "organizer-fetch" | "group-fetch";
+export type ScrapeRunKind =
+  | "cron"
+  | "sync"
+  | "organizer-fetch"
+  | "group-fetch"
+  | "refresh";
 export type ScrapeRunStatus = "running" | "ok" | "error";
 
 /** A scrape run with its fetched-event count, for the stats page. */

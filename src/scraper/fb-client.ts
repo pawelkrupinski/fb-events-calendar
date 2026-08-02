@@ -4,9 +4,12 @@ import type { AppEvent, SourceType } from "../models.js";
 import {
   openSession,
   scrapeSource,
+  refreshEvent,
   sourcePause,
   isLoggedIn,
+  type RefreshResult,
   type SourceResult,
+  type StoredEventRef,
 } from "./facebook.js";
 import { ensureFreshSession } from "./fb-session.js";
 
@@ -85,6 +88,11 @@ export interface FbCrawlListener {
   onPast?(fbid: string): void;
   /** Per-channel completion summary (events found, errors, throttle signal). */
   onSourceComplete?(result: SourceResult): void;
+  /**
+   * Verdict from re-visiting one already-stored event's page. Fired once per
+   * event in the freshness pass (see {@link FbCrawlInput.refreshRefs}).
+   */
+  onRefresh?(result: RefreshResult): void;
   /** A non-fatal per-channel / per-event message (also logged by the client). */
   onError?(message: string): void;
   /** The crawl finished; `summary` totals what it saw. May be async. */
@@ -101,6 +109,14 @@ export interface FbCrawlInput {
    * `rescheduleCandidateIds`.
    */
   refetchIds?: KnownIdsSource;
+  /**
+   * Already-stored events to re-visit after the channels are crawled, to catch
+   * changes the ordinary crawl structurally cannot see (a moved date, a deleted
+   * occurrence, a new date on a recurring series — see `refreshEvent`). Each
+   * verdict is reported via {@link FbCrawlListener.onRefresh}. Keep the list
+   * short: every entry is one more detail-page load.
+   */
+  refreshRefs?: StoredEventRef[] | (() => StoredEventRef[] | Promise<StoredEventRef[]>);
   listener?: FbCrawlListener;
   /** Reference time for past/upcoming classification (epoch s). Defaults to now. */
   nowTs?: number;
@@ -113,6 +129,8 @@ export interface CrawlSummary {
   pastIds: number;
   /** True if any channel came back throttled (listed events, none parseable). */
   throttled: boolean;
+  /** How many stored events the freshness pass re-visited. */
+  refreshed: number;
 }
 
 export interface FbClientOptions {
@@ -211,6 +229,7 @@ export class FbClient {
     let eventsCount = 0;
     let pastCount = 0;
     let throttledCount = 0;
+    let refreshedCount = 0;
     let aborted = false;
     let next = 0; // index of the next channel to claim (shared across workers)
 
@@ -278,6 +297,31 @@ export class FbClient {
 
       const workers = Math.min(this.concurrency, channels.length);
       await Promise.all(Array.from({ length: workers }, () => worker()));
+
+      // Freshness pass: re-visit a bounded slice of already-stored events to
+      // catch edits the crawl above structurally cannot see. Runs last, in the
+      // same session, sequentially and paced — it's pure extra request volume,
+      // so it must never compete with discovering genuinely new events. Skipped
+      // entirely when the crawl already looked throttled.
+      const refs = input.refreshRefs
+        ? typeof input.refreshRefs === "function"
+          ? await input.refreshRefs()
+          : input.refreshRefs
+        : [];
+      if (refs.length > 0 && throttledCount === 0) {
+        console.log(`Re-checking ${refs.length} stored event(s) for changes…`);
+        for (const ref of refs) {
+          const res = await refreshEvent(session.context, ref, nowTs);
+          refreshedCount++;
+          listener?.onRefresh?.(res);
+          await sourcePause(1500, 3500);
+        }
+      } else if (refs.length > 0) {
+        console.warn(
+          `⚠ Skipping the freshness re-check of ${refs.length} event(s) — ` +
+            "this crawl looked throttled.",
+        );
+      }
     } finally {
       await session.close();
       this._running = false;
@@ -288,6 +332,7 @@ export class FbClient {
       events: eventsCount,
       pastIds: pastCount,
       throttled: throttledCount > 0,
+      refreshed: refreshedCount,
     };
     await listener?.onCrawlComplete?.(summary);
     return summary;
@@ -331,4 +376,4 @@ export class FbClient {
 
 // Re-exported so callers can wire a single import for both the engine and the
 // per-source result shape it hands the listener.
-export type { SourceResult } from "./facebook.js";
+export type { RefreshResult, SourceResult, StoredEventRef } from "./facebook.js";
