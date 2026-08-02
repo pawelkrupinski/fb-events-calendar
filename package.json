@@ -15,6 +15,7 @@
     "scrape": "tsx src/scraper/run.ts",
     "sync": "tsx src/scraper/run.ts --sync",
     "refresh": "tsx src/scraper/run.ts --refresh",
+    "alert:test": "tsx src/alert-test.ts",
     "fb:login": "tsx src/scraper/refresh-session.ts --login",
     "fb:refresh": "tsx src/scraper/refresh-session.ts",
     "groups:list": "tsx src/scraper/list-groups.ts",

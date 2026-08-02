@@ -41,6 +41,15 @@ const envSchema = z.object({
   // mid-run, a scheduler that stopped firing). Should comfortably exceed the
   // CRON_SCHEDULE interval so a single skipped run isn't reported; 0 disables.
   ALERT_STALE_HOURS: z.coerce.number().nonnegative().default(24),
+  // Resend (https://resend.com) API key. When set it's used in preference to
+  // SMTP: one authenticated HTTPS POST, so it works where SMTP ports are
+  // blocked and needs no local mail configuration. Blank falls back to SMTP.
+  RESEND_API_KEY: z.string().default(""),
+  // From: address used by the Resend transport. Resend's shared
+  // `onboarding@resend.dev` sender needs no DNS setup but may only deliver to
+  // the address that owns the Resend account; point this at a verified domain
+  // to mail anywhere else.
+  ALERT_FROM: z.string().default("Events Watchdog <onboarding@resend.dev>"),
   SMTP_HOST: z.string().default("smtp.gmail.com"),
   SMTP_PORT: z.coerce.number().int().positive().default(465),
   SMTP_USER: z.string().default(""),

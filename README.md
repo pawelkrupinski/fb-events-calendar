@@ -121,7 +121,8 @@ to disable and scrape manually instead.
 | `CRON_ENABLED`  | `true`               | `false` disables the in-process scheduler    |
 | `ALERT_EMAIL`   | —                    | Where failure alerts go; blank disables them |
 | `ALERT_STALE_HOURS` | `24`             | Alert if no scheduled scrape succeeded in this long (`0` disables) |
-| `SMTP_USER` / `SMTP_PASS` | —          | **Required to actually send alerts** — blank means log-only |
+| `RESEND_API_KEY` | —               | Resend API key; preferred transport when set |
+| `SMTP_USER` / `SMTP_PASS` | —          | SMTP fallback (Gmail app password)           |
 
 ## Scripts
 
@@ -131,6 +132,7 @@ to disable and scrape manually instead.
 | `npm run scrape`  | One-shot scrape of the whole watchlist           |
 | `npm run sync`    | Incremental: scrape only newly-added sources, purge dropped ones |
 | `npm run refresh` | Re-check stored events for changed/deleted/new dates (see below) |
+| `npm run alert:test` | Send a test failure alert and report whether it was delivered |
 | `npm run migrate` | Create the SQLite schema                         |
 | `npm run build`   | Type-check and compile to `dist/`                |
 | `npm start`       | Run the compiled server from `dist/`             |
@@ -211,10 +213,27 @@ Repeat alerts for the same fault are throttled to one per 12 hours (a *new*
 fault always gets through immediately, and a clean run re-arms everything), so
 a persistent problem doesn't train you to ignore the mail.
 
-> ⚠️ **Alerts are only emailed if `SMTP_USER`/`SMTP_PASS` are set.** Without
-> them every alert is written to the server log and nowhere else — which is
-> worse than no alerting, because it reads as "we'd have been told". The log
-> line says `ALERT NOT DELIVERED` in that case.
+#### Getting the mail delivered
+
+Alerts need one credential — there's no zero-config path that reaches Gmail,
+because mail sent straight from a home IP with no SPF/DKIM is dropped or
+spam-filed. Set **one** of these in `.env`:
+
+| Transport | Setup | Notes |
+| --------- | ----- | ----- |
+| **Resend** (preferred) | Sign up at [resend.com](https://resend.com), paste the key from [resend.com/api-keys](https://resend.com/api-keys) into `RESEND_API_KEY` | One HTTPS POST, so it works where SMTP ports are blocked. Free tier is far above what alerting needs. The default `ALERT_FROM` needs no DNS setup, but only delivers to the address that owns the Resend account — point it at a verified domain to mail elsewhere. |
+| **Gmail SMTP** | Enable 2FA, create an app password at [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords), set `SMTP_USER`/`SMTP_PASS` | No new account, but tied to Google's app-password policy. |
+
+Then confirm it actually works:
+
+```bash
+npm run alert:test   # prints the chosen transport, sends a test alert, exits non-zero if it didn't land
+```
+
+> ⚠️ **With neither set, nothing is emailed.** Every alert goes to the server
+> log and nowhere else — worse than no alerting, because it reads as "we'd have
+> been told". The log line says `ALERT NOT DELIVERED` in that case, and
+> `npm run alert:test` exits non-zero.
 
 ## Notes
 

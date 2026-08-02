@@ -187,6 +187,64 @@ describe("sendAlertOnce", () => {
     expect(errors.filter((e) => e.includes("Subject"))).toHaveLength(2);
   });
 
+  it("reports an undelivered alert as undelivered, with the reason", async () => {
+    // The outcome is what `npm run alert:test` trusts, so "no transport
+    // configured" must never read as success.
+    const { sendAlert } = await import("../src/notify.js");
+    captureAlerts();
+
+    const outcome = await sendAlert("Subject", "Body");
+    expect(outcome).toMatchObject({ delivered: false, reason: "unconfigured" });
+  });
+
+  it("uses the Resend HTTP transport when an API key is present", async () => {
+    const { config } = await import("../src/config.js");
+    const { sendAlert } = await import("../src/notify.js");
+    captureAlerts();
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response('{"id":"abc"}', { status: 200 }));
+    const prev = config.RESEND_API_KEY;
+    config.RESEND_API_KEY = "re_test_key";
+    try {
+      const outcome = await sendAlert("Subject", "Body");
+      expect(outcome).toMatchObject({ delivered: true, via: "resend" });
+
+      const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe("https://api.resend.com/emails");
+      expect((init.headers as Record<string, string>).Authorization).toBe(
+        "Bearer re_test_key",
+      );
+      expect(JSON.parse(init.body as string).to).toEqual([config.ALERT_EMAIL]);
+    } finally {
+      config.RESEND_API_KEY = prev;
+    }
+  });
+
+  it("reports a rejected send as undelivered rather than swallowing it", async () => {
+    // Resend's 403 for an unverified sender is the failure people actually hit;
+    // it must not look like a delivered alert.
+    const { config } = await import("../src/config.js");
+    const { sendAlert } = await import("../src/notify.js");
+    const errors = captureAlerts();
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response('{"message":"domain not verified"}', { status: 403 }),
+    );
+    const prev = config.RESEND_API_KEY;
+    config.RESEND_API_KEY = "re_test_key";
+    try {
+      const outcome = await sendAlert("Subject", "Body");
+      expect(outcome.delivered).toBe(false);
+      expect(outcome).toMatchObject({ reason: "failed" });
+      expect((outcome as { detail: string }).detail).toContain("domain not verified");
+      expect(errors.some((e) => e.includes("ALERT NOT DELIVERED"))).toBe(true);
+    } finally {
+      config.RESEND_API_KEY = prev;
+    }
+  });
+
   it("logs the whole alert at error level when SMTP can't deliver it", async () => {
     // An alert nobody receives must not look like an alert that was sent.
     const errors = captureAlerts();
