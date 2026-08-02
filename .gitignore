@@ -5,6 +5,10 @@ dist/
 *.db-wal
 *.db-shm
 .env
+# Local secret overrides — never commit. Broad on purpose: an unignored
+# .env.local is one `git add -A` away from a leaked credential.
+.env.local
+.env.*.local
 .auth/
 data/
 *.log

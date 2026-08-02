@@ -4,11 +4,18 @@ import { dirname, resolve } from "node:path";
 import dotenv from "dotenv";
 import { z } from "zod";
 
-dotenv.config();
-
 const __dirname = dirname(fileURLToPath(import.meta.url));
 /** Repo root — config.ts lives in src/, so root is one level up. */
 export const ROOT = resolve(__dirname, "..");
+
+// `.env.local` first, then `.env`. dotenv never overwrites a variable that's
+// already set, so loading the local file first is what gives it precedence —
+// the usual convention: `.env` carries the shape and the non-secret defaults,
+// `.env.local` the machine-specific secrets. Both are gitignored; neither has
+// to exist. Paths are resolved against the repo root, not the cwd, so a CLI
+// run from another directory still finds them.
+dotenv.config({ path: resolve(ROOT, ".env.local") });
+dotenv.config({ path: resolve(ROOT, ".env") });
 
 // ── Environment ────────────────────────────────────────────────────────────────
 

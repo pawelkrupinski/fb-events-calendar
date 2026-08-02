@@ -12,9 +12,17 @@ const HOUR = 60 * 60;
 
 migrate();
 
+const { config } = await import("../src/config.js");
+
 beforeEach(() => {
   getDb().exec(`DELETE FROM scrape_runs`);
   vi.restoreAllMocks();
+  // Force the log-only transport regardless of what the machine's .env files
+  // hold. test/setup.ts already blanks these, but asserting it here means a
+  // test that pokes config can't leave a live credential set for the next one.
+  config.RESEND_API_KEY = "";
+  config.SMTP_USER = "";
+  config.SMTP_PASS = "";
 });
 
 afterAll(() => {
