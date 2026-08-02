@@ -1642,6 +1642,43 @@ export function finishScrapeRun(
     .run({ id, status, finished_at: finishedAt, events_new: eventsNew, error });
 }
 
+/**
+ * Close out scrape runs still marked 'running' that started more than
+ * `maxAgeSec` ago — they're zombies, not work in progress.
+ *
+ * A run row is only ever closed by the process that opened it, so anything
+ * that kills that process mid-crawl (a `tsx watch` reload on a source edit, a
+ * crash, a reboot) strands the row at 'running' forever. Left alone those rows
+ * make the stats page claim a scrape is in flight and, worse, hide the fact
+ * that a scheduled crawl never actually completed. Returns rows reaped.
+ */
+export function reapStuckRuns(nowTs: number, maxAgeSec = 2 * 60 * 60): number {
+  const info = getDb()
+    .prepare(
+      `UPDATE scrape_runs
+       SET status = 'error', finished_at = :nowTs,
+           error = COALESCE(error, 'interrupted — the process died before the run finished')
+       WHERE status = 'running' AND started_at < :cutoff`,
+    )
+    .run({ nowTs, cutoff: nowTs - maxAgeSec });
+  return Number(info.changes);
+}
+
+/**
+ * When the newest successful run of `kind` finished (epoch seconds), or null if
+ * there has never been one. Drives the staleness watchdog: a scraper that has
+ * stopped producing is the failure that matters, however it's failing.
+ */
+export function lastSuccessfulRunAt(kind: ScrapeRunKind = "cron"): number | null {
+  const row = getDb()
+    .prepare(
+      `SELECT MAX(finished_at) AS ts FROM scrape_runs
+       WHERE kind = :kind AND status = 'ok' AND finished_at IS NOT NULL`,
+    )
+    .get({ kind }) as { ts: number | null } | undefined;
+  return row?.ts ?? null;
+}
+
 /** Snapshot the events a run fetched. INSERT OR IGNORE (idempotent per batch). */
 export function addRunEvents(runId: number, events: AppEvent[]): number {
   if (events.length === 0) return 0;

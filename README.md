@@ -119,6 +119,9 @@ to disable and scrape manually instead.
 | `HOST`          | `127.0.0.1`          | Bind address (localhost only by default)     |
 | `CRON_SCHEDULE` | `0 7,13,19 * * *`    | Standard cron expression for auto-scrapes    |
 | `CRON_ENABLED`  | `true`               | `false` disables the in-process scheduler    |
+| `ALERT_EMAIL`   | —                    | Where failure alerts go; blank disables them |
+| `ALERT_STALE_HOURS` | `24`             | Alert if no scheduled scrape succeeded in this long (`0` disables) |
+| `SMTP_USER` / `SMTP_PASS` | —          | **Required to actually send alerts** — blank means log-only |
 
 ## Scripts
 
@@ -183,6 +186,35 @@ imminent ones win:
 
 Run it on demand with `npm run refresh`, or against specific events with
 `npx tsx src/scraper/run.ts --refresh <fbid> [<fbid>…]`.
+
+### Knowing when the scraper dies
+
+A stale calendar looks exactly like a quiet one, so failures are alerted rather
+than left in the log:
+
+- **Any failed scheduled scrape** is emailed, with an actionable hint where the
+  cause is recognisable (a missing Playwright browser, a full disk, a locked
+  database). This matters because most scrape failures are environmental and
+  fail *silently* — the site keeps serving whatever it last scraped.
+- **A dead Facebook session** keeps its old behaviour: one automatic retry
+  after 5 minutes, alerting only if that retry also fails, so a transient
+  logged-out blip doesn't page anyone.
+- **No successful scrape in `ALERT_STALE_HOURS`** is the catch-all for failures
+  that throw nothing at all — a hung crawl, a process killed mid-run, a
+  scheduler that quietly stopped firing.
+- **Interrupted runs are reaped.** A run row is only closed by the process that
+  opened it, so a crash or a `tsx watch` reload mid-crawl strands it at
+  "running" forever; anything older than 2 hours is marked failed, which also
+  stops the stats page claiming a scrape is in flight.
+
+Repeat alerts for the same fault are throttled to one per 12 hours (a *new*
+fault always gets through immediately, and a clean run re-arms everything), so
+a persistent problem doesn't train you to ignore the mail.
+
+> ⚠️ **Alerts are only emailed if `SMTP_USER`/`SMTP_PASS` are set.** Without
+> them every alert is written to the server log and nowhere else — which is
+> worse than no alerting, because it reads as "we'd have been told". The log
+> line says `ALERT NOT DELIVERED` in that case.
 
 ## Notes
 

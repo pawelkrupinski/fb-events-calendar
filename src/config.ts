@@ -31,10 +31,16 @@ const envSchema = z.object({
     .default("true")
     .transform((v) => v.toLowerCase() !== "false"),
   // ── Failure alerts ─────────────────────────────────────────────────────────
-  // Where to email when a scrape fails because the FB session is dead. Blank
-  // disables alerting. SMTP_* configure the sender (Gmail defaults); leaving
-  // SMTP_USER/SMTP_PASS blank turns the email into a logged warning instead.
+  // Where to email when a scheduled scrape fails, or when the scraper has gone
+  // quiet for too long. Blank disables alerting. SMTP_* configure the sender
+  // (Gmail defaults); leaving SMTP_USER/SMTP_PASS blank turns the email into a
+  // logged warning instead — the alert is then only in the server log.
   ALERT_EMAIL: z.string().default("pawel.krupinski@gmail.com"),
+  // Alert when no scheduled scrape has SUCCEEDED for this many hours — the
+  // catch-all for failures that throw nothing (a hung crawl, a process killed
+  // mid-run, a scheduler that stopped firing). Should comfortably exceed the
+  // CRON_SCHEDULE interval so a single skipped run isn't reported; 0 disables.
+  ALERT_STALE_HOURS: z.coerce.number().nonnegative().default(24),
   SMTP_HOST: z.string().default("smtp.gmail.com"),
   SMTP_PORT: z.coerce.number().int().positive().default(465),
   SMTP_USER: z.string().default(""),

@@ -7,7 +7,8 @@ import {
   fbClient,
   FbSessionError,
 } from "./scraper/run.js";
-import { sendAlert } from "./notify.js";
+import { sendAlertOnce, clearAlert } from "./notify.js";
+import { reapStuckRuns, lastSuccessfulRunAt } from "./db.js";
 import type { Source } from "./models.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -19,6 +20,77 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * and we stop (no further retry) so we never loop.
  */
 const FB_RETRY_DELAY_MS = 5 * 60_000;
+
+/** Alert keys — one per distinct fault, so each throttles independently. */
+const ALERT_SCRAPE_FAILED = "cron-failed";
+const ALERT_SCRAPE_STALE = "cron-stale";
+
+/**
+ * Turn a crawl failure into an actionable alert body. Most scrape failures are
+ * one of a handful of environment problems whose raw stack tells you nothing
+ * about the fix, so name the fix where we recognise the fault.
+ *
+ * The `key` suffix keeps distinct faults on separate cooldowns: a missing
+ * browser that's been alerting all week must not suppress the first alert about
+ * a newly-expired cookie.
+ */
+export function classifyFailure(err: unknown): { key: string; hint: string } {
+  const msg = (err as Error)?.message ?? String(err);
+  if (/Executable doesn't exist|playwright install/i.test(msg)) {
+    return {
+      key: "browser-missing",
+      hint:
+        "Playwright's browser binary is missing — this usually follows a " +
+        "Playwright upgrade or a cleared cache.\n\nFix: run `npx playwright " +
+        "install chromium` in the project directory.",
+    };
+  }
+  if (/ENOSPC|no space left/i.test(msg)) {
+    return { key: "disk-full", hint: "The disk is full — free some space and re-run." };
+  }
+  if (/SQLITE_|database is locked|disk I\/O/i.test(msg)) {
+    return {
+      key: "database",
+      hint:
+        "The SQLite database rejected a write. Check data/events.db is intact " +
+        "and no other process is holding it.",
+    };
+  }
+  return { key: "other", hint: "See the server log for the full stack trace." };
+}
+
+/**
+ * Alert when the scraper has stopped producing, however it's failing.
+ *
+ * Per-failure alerts only fire when a run throws — they can't catch a crawl
+ * that hangs, a process killed mid-run, or a scheduler that never fires at all.
+ * Those are the failure modes that stay silent longest, and "no successful
+ * scrape since X" catches all of them with one check. Runs on every tick,
+ * before the scrape, so it reports on the gap that has already elapsed.
+ */
+function checkStaleness(): void {
+  const staleAfterMs = config.ALERT_STALE_HOURS * 60 * 60_000;
+  if (staleAfterMs <= 0) return; // 0 disables the watchdog
+  const last = lastSuccessfulRunAt("cron");
+  const ageMs = last === null ? Infinity : Date.now() - last * 1000;
+  if (ageMs < staleAfterMs) {
+    clearAlert(ALERT_SCRAPE_STALE); // healthy again — re-arm for next time
+    return;
+  }
+  const since =
+    last === null
+      ? "There is no record of a successful scheduled scrape at all."
+      : `The last successful scheduled scrape finished ${new Date(
+          last * 1000,
+        ).toLocaleString()} — ${Math.floor(ageMs / 3_600_000)} hours ago.`;
+  void sendAlertOnce(
+    ALERT_SCRAPE_STALE,
+    "Facebook scraper has gone quiet — calendar is going stale",
+    `${since}\n\nThe schedule is "${config.CRON_SCHEDULE}", so a scrape should ` +
+      `have succeeded well before now. Check the stats page and the server log; ` +
+      `a crawl that hangs or a process killed mid-run leaves no error behind.`,
+  );
+}
 
 let running = false;
 
@@ -54,30 +126,72 @@ async function guarded(
 }
 
 /**
- * Guarded cron scrape — skips if a previous run is still in flight. On a dead
- * FB session it emails an alert and (unless this already *is* the retry) kicks
- * off one more scrape after a delay.
+ * Guarded cron scrape — skips if a previous run is still in flight.
+ *
+ * Every failure is alerted, not just a dead session: the failure that hurt most
+ * in practice was a missing Playwright browser, which threw on launch, was
+ * recorded as a failed run, and told nobody — the calendar simply stopped
+ * updating. A dead session keeps its special handling (a distinct message plus
+ * one automatic retry), because it's the one fault that's often transient.
+ *
+ * Housekeeping runs first: zombie run rows are reaped and the staleness
+ * watchdog gets a chance to fire before this tick's own outcome is known.
  */
 async function tick(isRetry = false): Promise<void> {
-  await guarded("cron", runScrape, (err) => {
-    if (!(err instanceof FbSessionError)) return;
+  try {
+    const reaped = reapStuckRuns(Math.floor(Date.now() / 1000));
+    if (reaped > 0)
+      console.warn(`[cron] reaped ${reaped} interrupted scrape run(s).`);
+    checkStaleness();
+  } catch (err) {
+    console.error("[cron] pre-tick housekeeping failed:", err);
+  }
+
+  // `guarded` reports whether it got the lock, not whether the scrape worked —
+  // it swallows the error into onError — so track the outcome ourselves.
+  let failed = false;
+  const ran = await guarded("cron", runScrape, (err) => {
+    failed = true;
+    if (!(err instanceof FbSessionError)) {
+      const { key, hint } = classifyFailure(err);
+      void sendAlertOnce(
+        `${ALERT_SCRAPE_FAILED}:${key}`,
+        "Facebook scrape failed — the calendar has stopped updating",
+        `The scheduled scrape ("${config.CRON_SCHEDULE}") failed:\n\n` +
+          `${(err as Error)?.stack ?? String(err)}\n\n${hint}\n\n` +
+          "Until this is fixed the calendar keeps serving whatever it last " +
+          "scraped, so events will drift out of date without looking wrong.",
+      );
+      return;
+    }
     if (isRetry) {
-      void sendAlert(
+      void sendAlertOnce(
+        `${ALERT_SCRAPE_FAILED}:session`,
         "Facebook scrape failed again — session still dead",
         `${err.message}\n\nThe automatic retry also failed. ` +
           "Refresh the FB_* cookies in .env from a logged-in browser, then re-run.",
       );
       return;
     }
-    void sendAlert(
-      "Facebook scrape failed — session expired",
-      `${err.message}\n\nKicking off one more scrape in ` +
-        `${Math.round(FB_RETRY_DELAY_MS / 60_000)} min in case it was a transient blip.`,
+    // The first failure of a pair: don't alert yet. The retry below usually
+    // clears a transient logged-out blip, and alerting on both halves of one
+    // incident is how an alert channel earns being ignored. If the retry fails
+    // too, the branch above reports it.
+    console.warn(
+      `[cron] FB session looks dead; retrying in ` +
+        `${Math.round(FB_RETRY_DELAY_MS / 60_000)} min before alerting.`,
     );
     // running is reset in guarded's finally before this delay elapses, so the
     // retry tick re-acquires the lock cleanly.
     setTimeout(() => void tick(true), FB_RETRY_DELAY_MS);
   });
+
+  // A clean run re-arms every fault alert, so if the same problem returns next
+  // week it's reported then rather than being swallowed by a stale cooldown.
+  if (ran && !failed) {
+    for (const k of ["browser-missing", "disk-full", "database", "other", "session"])
+      clearAlert(`${ALERT_SCRAPE_FAILED}:${k}`);
+  }
 }
 
 /**
