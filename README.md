@@ -235,9 +235,70 @@ npm run alert:test   # prints the chosen transport, sends a test alert, exits no
 > been told". The log line says `ALERT NOT DELIVERED` in that case, and
 > `npm run alert:test` exits non-zero.
 
+## Running as a service (macOS launchd)
+
+The web server (which also drives the scrape schedule) runs as a per-user
+launchd agent, plus a watchdog that covers the one failure `KeepAlive` can't.
+
+The plists live in `~/Library/LaunchAgents/` and are **not** in this repo:
+launchd requires absolute paths, so they're specific to one machine and one
+user. Create them from the templates below, replacing `/Users/YOU/projects/events`
+with your checkout path.
+
+**`com.kinowo.events.plist`** — the server itself. `WorkingDirectory` must be
+the project root so `dotenv` finds `.env`/`.env.local`.
+
+```xml
+<key>Label</key>            <string>com.kinowo.events</string>
+<key>ProgramArguments</key> <array>
+  <string>/opt/homebrew/bin/node</string>
+  <string>/Users/YOU/projects/events/node_modules/.bin/tsx</string>
+  <string>watch</string>
+  <string>src/web/server.ts</string>
+</array>
+<key>WorkingDirectory</key> <string>/Users/YOU/projects/events</string>
+<key>RunAtLoad</key>        <true/>
+<key>KeepAlive</key>        <true/>
+<key>StandardOutPath</key>  <string>/Users/YOU/.events-logs/server.out.log</string>
+<key>StandardErrorPath</key><string>/Users/YOU/.events-logs/server.err.log</string>
+```
+
+**`com.kinowo.events-watchdog.plist`** — runs `events-watchdog.sh` (in this
+repo) every 30s:
+
+```xml
+<key>Label</key>            <string>com.kinowo.events-watchdog</string>
+<key>ProgramArguments</key> <array>
+  <string>/bin/sh</string>
+  <string>/Users/YOU/projects/events/events-watchdog.sh</string>
+</array>
+<key>StartInterval</key>    <integer>30</integer>
+<key>RunAtLoad</key>        <true/>
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kinowo.events.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kinowo.events-watchdog.plist
+launchctl print gui/$(id -u)/com.kinowo.events     # status
+launchctl bootout gui/$(id -u)/com.kinowo.events   # stop
+./tail-logs.sh                                     # follow both server logs
+```
+
+**Why the watchdog exists.** The server runs under `tsx watch` for live reload
+on source edits. On a *crash*, though, `tsx watch` parks
+("Waiting for file changes before restarting…") without exiting — so the
+watcher process is still alive, `KeepAlive` never sees a dead job, and the
+server stays silently down until someone edits a file. The watchdog probes the
+port instead and `kickstart -k`s the job when nothing answers. Two probes 2s
+apart avoid false positives during a legitimate reload.
+
+Note this covers the *server* being down, not the scraper failing — that's what
+the alerting above is for.
+
 ## Notes
 
 - Facebook periodically changes its page markup, which can break the scraper;
   if a source suddenly returns zero events, the selectors in
   `src/scraper/facebook.ts` likely need updating.
-- Runs locally only — no deployment is configured.
+- Runs on one machine as a launchd agent (see above); there's no remote
+  deployment, and the DB is a local SQLite file.
