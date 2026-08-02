@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Crash-recovery watchdog for com.kinowo.events.
+
+  Runs events-watchdog.sh every 30s. If the events server isn't listening
+  on 127.0.0.1:9001, it kickstarts the main job. This recovers the one
+  failure mode `tsx watch` + KeepAlive cannot handle on its own: when
+  tsx parks after a crash, the watcher process stays alive, so KeepAlive
+  never restarts it and the server stays silently down.
+
+  Live reload on source edits is still handled by `tsx watch` in the main
+  job (com.kinowo.events) -- this watchdog only covers crashes.
+
+  Install: cp com.kinowo.events-watchdog.plist ~/Library/LaunchAgents/
+           launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kinowo.events-watchdog.plist
+  Unload:  launchctl bootout   gui/$(id -u)/com.kinowo.events-watchdog
+  Status:  launchctl print gui/$(id -u)/com.kinowo.events-watchdog
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.kinowo.events-watchdog</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>/Users/pawel/projects/events/events-watchdog.sh</string>
+  </array>
+
+  <key>StartInterval</key>
+  <integer>30</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/pawel/.events-logs/watchdog.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/pawel/.events-logs/watchdog.err.log</string>
+</dict>
+</plist>

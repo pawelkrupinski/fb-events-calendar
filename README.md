@@ -240,43 +240,21 @@ npm run alert:test   # prints the chosen transport, sends a test alert, exits no
 The web server (which also drives the scrape schedule) runs as a per-user
 launchd agent, plus a watchdog that covers the one failure `KeepAlive` can't.
 
-The plists live in `~/Library/LaunchAgents/` and are **not** in this repo:
-launchd requires absolute paths, so they're specific to one machine and one
-user. Create them from the templates below, replacing `/Users/YOU/projects/events`
-with your checkout path.
+Both plists are kept in this repo and copied into `~/Library/LaunchAgents/` to
+install:
 
-**`com.kinowo.events.plist`** — the server itself. `WorkingDirectory` must be
-the project root so `dotenv` finds `.env`/`.env.local`.
+- **`com.kinowo.events.plist`** — the server itself. `WorkingDirectory` must be
+  the project root so `dotenv` finds `.env`/`.env.local`.
+- **`com.kinowo.events-watchdog.plist`** — runs `events-watchdog.sh` every 30s.
 
-```xml
-<key>Label</key>            <string>com.kinowo.events</string>
-<key>ProgramArguments</key> <array>
-  <string>/opt/homebrew/bin/node</string>
-  <string>/Users/YOU/projects/events/node_modules/.bin/tsx</string>
-  <string>watch</string>
-  <string>src/web/server.ts</string>
-</array>
-<key>WorkingDirectory</key> <string>/Users/YOU/projects/events</string>
-<key>RunAtLoad</key>        <true/>
-<key>KeepAlive</key>        <true/>
-<key>StandardOutPath</key>  <string>/Users/YOU/.events-logs/server.out.log</string>
-<key>StandardErrorPath</key><string>/Users/YOU/.events-logs/server.err.log</string>
-```
-
-**`com.kinowo.events-watchdog.plist`** — runs `events-watchdog.sh` (in this
-repo) every 30s:
-
-```xml
-<key>Label</key>            <string>com.kinowo.events-watchdog</string>
-<key>ProgramArguments</key> <array>
-  <string>/bin/sh</string>
-  <string>/Users/YOU/projects/events/events-watchdog.sh</string>
-</array>
-<key>StartInterval</key>    <integer>30</integer>
-<key>RunAtLoad</key>        <true/>
-```
+> ⚠️ launchd requires **absolute** paths, so the committed copies hardcode
+> `/Users/pawel/projects/events`, `/Users/pawel/.events-logs/` and Homebrew's
+> `/opt/homebrew/bin/node`. On any other machine or user, edit those three
+> before bootstrapping — nothing detects a mismatch, the job just fails to
+> start. (`events-watchdog.sh` itself is portable and needs no edits.)
 
 ```bash
+cp com.kinowo.events*.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kinowo.events.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kinowo.events-watchdog.plist
 launchctl print gui/$(id -u)/com.kinowo.events     # status

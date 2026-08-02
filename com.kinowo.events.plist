@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Auto-starts the events web server (Fastify) at login and keeps it
+  alive. Listens on the host/port from ~/projects/events/.env
+  (HOST=127.0.0.1, PORT=9001). WorkingDirectory must be the project
+  root so dotenv.config() picks up .env.
+
+  Load:    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kinowo.events.plist
+  Unload:  launchctl bootout   gui/$(id -u)/com.kinowo.events
+  Status:  launchctl print gui/$(id -u)/com.kinowo.events
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.kinowo.events</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/pawel/projects/events/node_modules/.bin/tsx</string>
+    <string>watch</string>
+    <string>src/web/server.ts</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/pawel/projects/events</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/pawel/.events-logs/server.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/pawel/.events-logs/server.err.log</string>
+</dict>
+</plist>
