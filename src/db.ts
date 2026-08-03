@@ -196,6 +196,11 @@ export function migrate(): void {
     "ignored INTEGER NOT NULL DEFAULT 0",
   );
   addColumnIfMissing(d, "scrape_runs", "label_url", "label_url TEXT");
+  // PID of the process that opened the run. A run row is only ever closed by
+  // that process, so the pid is what tells a restarted server which 'running'
+  // rows are zombies (owner gone) rather than work genuinely still in flight —
+  // see reapDeadRuns. NULL on rows written before this column existed.
+  addColumnIfMissing(d, "scrape_runs", "pid", "pid INTEGER");
   // Freshness bookkeeping for the re-check pass (see refreshDueRefs). Kept off
   // AppEvent deliberately — these describe our verification of a row, not the
   // event itself. `checked_at` is NULL on rows that predate the pass; the query
@@ -1617,10 +1622,16 @@ export function startScrapeRun(
 ): number {
   const info = getDb()
     .prepare(
-      `INSERT INTO scrape_runs (kind, label, label_url, started_at, status)
-       VALUES (:kind, :label, :label_url, :started_at, 'running')`,
+      `INSERT INTO scrape_runs (kind, label, label_url, started_at, status, pid)
+       VALUES (:kind, :label, :label_url, :started_at, 'running', :pid)`,
     )
-    .run({ kind, label, label_url: labelUrl, started_at: startedAt });
+    .run({
+      kind,
+      label,
+      label_url: labelUrl,
+      started_at: startedAt,
+      pid: process.pid,
+    });
   return Number(info.lastInsertRowid);
 }
 
@@ -1657,11 +1668,116 @@ export function reapStuckRuns(nowTs: number, maxAgeSec = 2 * 60 * 60): number {
     .prepare(
       `UPDATE scrape_runs
        SET status = 'error', finished_at = :nowTs,
-           error = COALESCE(error, 'interrupted — the process died before the run finished')
+           error = COALESCE(error, :err)
        WHERE status = 'running' AND started_at < :cutoff`,
     )
-    .run({ nowTs, cutoff: nowTs - maxAgeSec });
+    .run({ nowTs, cutoff: nowTs - maxAgeSec, err: INTERRUPTED_ERROR });
   return Number(info.changes);
+}
+
+/**
+ * The error text a reaped run carries. Also the marker
+ * {@link countInterruptedRuns} matches on, so the two must agree — an
+ * interruption is the one failure with no stack of its own to record.
+ */
+export const INTERRUPTED_ERROR =
+  "interrupted — the process died before the run finished";
+
+/** A run closed out by {@link reapDeadRuns}. */
+export interface ReapedRun {
+  id: number;
+  kind: ScrapeRunKind;
+  startedAt: number;
+}
+
+/** Whether a process id is still running. */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0); // signal 0 = existence check, doesn't kill
+    return true;
+  } catch (err) {
+    // EPERM means it exists but belongs to another user — alive, just not ours.
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Close out 'running' rows whose owning process is gone, and return them.
+ *
+ * This is {@link reapStuckRuns}'s precise counterpart. The age-based reaper has
+ * to wait out its grace period before it can tell a zombie from a long crawl,
+ * which means a run killed seconds into a restart still reads as in-flight for
+ * hours. The pid answers it immediately: a run whose owner no longer exists can
+ * never be finished, whatever its age. Age remains the backstop for rows with
+ * no pid (written before the column existed) and for the vanishing case of a
+ * recycled pid.
+ *
+ * Rows owned by THIS process are never touched — mid-life that's the crawl
+ * we're running right now.
+ *
+ * `isAlive` is injectable for tests; it defaults to a real liveness check.
+ */
+export function reapDeadRuns(
+  nowTs: number,
+  isAlive: (pid: number) => boolean = pidAlive,
+): ReapedRun[] {
+  const d = getDb();
+  const rows = d
+    .prepare(
+      `SELECT id, kind, started_at AS startedAt, pid FROM scrape_runs
+       WHERE status = 'running' AND pid IS NOT NULL`,
+    )
+    .all() as unknown as Array<ReapedRun & { pid: number }>;
+  const dead = rows.filter((r) => r.pid !== process.pid && !isAlive(r.pid));
+  if (dead.length === 0) return [];
+
+  const stmt = d.prepare(
+    `UPDATE scrape_runs
+     SET status = 'error', finished_at = :nowTs, error = COALESCE(error, :err)
+     WHERE id = :id AND status = 'running'`,
+  );
+  d.exec("BEGIN");
+  try {
+    for (const r of dead) stmt.run({ nowTs, err: INTERRUPTED_ERROR, id: r.id });
+    d.exec("COMMIT");
+  } catch (err) {
+    d.exec("ROLLBACK");
+    throw err;
+  }
+  return dead.map(({ id, kind, startedAt }) => ({ id, kind, startedAt }));
+}
+
+/**
+ * How many runs of `kind` since `sinceTs` were interrupted rather than failing
+ * on their own. Bounds the automatic retry: something that kills every crawl
+ * (a reload loop, a machine shutting down repeatedly) must not have us start a
+ * fresh crawl each time it happens.
+ */
+export function countInterruptedRuns(
+  kind: ScrapeRunKind,
+  sinceTs: number,
+): number {
+  const row = getDb()
+    .prepare(
+      `SELECT COUNT(*) AS n FROM scrape_runs
+       WHERE kind = :kind AND status = 'error' AND started_at >= :since
+         AND error = :err`,
+    )
+    .get({ kind, since: sinceTs, err: INTERRUPTED_ERROR }) as { n: number };
+  return Number(row.n);
+}
+
+/**
+ * When the newest run of `kind` STARTED (epoch seconds), successful or not, or
+ * null if there has never been one. The catch-up check measures from here
+ * rather than from the last success: a run that started is proof the scheduler
+ * fired, which is the thing we're looking for gaps in.
+ */
+export function lastRunStartedAt(kind: ScrapeRunKind = "cron"): number | null {
+  const row = getDb()
+    .prepare(`SELECT MAX(started_at) AS ts FROM scrape_runs WHERE kind = :kind`)
+    .get({ kind }) as { ts: number | null } | undefined;
+  return row?.ts ?? null;
 }
 
 /**

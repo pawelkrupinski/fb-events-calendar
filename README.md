@@ -119,6 +119,8 @@ to disable and scrape manually instead.
 | `HOST`          | `127.0.0.1`          | Bind address (localhost only by default)     |
 | `CRON_SCHEDULE` | `0 7,13,19 * * *`    | Standard cron expression for auto-scrapes    |
 | `CRON_ENABLED`  | `true`               | `false` disables the in-process scheduler    |
+| `CATCHUP_ENABLED` | `true`             | Make up ticks missed to sleep/downtime, and retry killed runs |
+| `CATCHUP_DELAY_MIN` | `2`              | Minutes before a catch-up scrape starts (debounces restart bursts) |
 | `ALERT_EMAIL`   | —                    | Where failure alerts go; blank disables them |
 | `ALERT_STALE_HOURS` | `24`             | Alert if no scheduled scrape succeeded in this long (`0` disables) |
 | `RESEND_API_KEY` | —               | Resend API key; preferred transport when set |
@@ -206,12 +208,40 @@ than left in the log:
   scheduler that quietly stopped firing.
 - **Interrupted runs are reaped.** A run row is only closed by the process that
   opened it, so a crash or a `tsx watch` reload mid-crawl strands it at
-  "running" forever; anything older than 2 hours is marked failed, which also
-  stops the stats page claiming a scrape is in flight.
+  "running" forever. Each row records its owning process, so a run whose owner
+  is gone is closed immediately rather than after a timeout; a 2-hour age rule
+  still backstops rows with no pid recorded.
 
 Repeat alerts for the same fault are throttled to one per 12 hours (a *new*
 fault always gets through immediately, and a clean run re-arms everything), so
 a persistent problem doesn't train you to ignore the mail.
+
+### Catching up on scrapes that never happened
+
+The scheduler is an in-process timer, so it only fires while the server is awake
+and alive, and node-cron never makes up a tick it missed. Two gaps follow, and
+neither raises an error — which is why they used to surface only as a staleness
+alert a day later:
+
+- **The machine slept, or was off, through a scheduled tick.** A heartbeat
+  notices the wall clock jumping ahead of the timer, and the same check runs at
+  startup against the last run the scheduler actually began. If the schedule
+  would have fired during the gap, a catch-up scrape is queued.
+- **A tick fired but its process was killed mid-crawl.** At startup, runs whose
+  owning process is gone are closed out and the scheduled crawl is retried.
+
+The retry is a resume in practice. Sources are crawled stalest-first and each is
+stamped the moment it finishes, so the ones the killed run covered now sort last
+and the ones it never reached sort first; events are persisted as they stream
+in, not at the end. A retry therefore continues roughly where the kill happened
+instead of repeating the whole crawl — the database is the checkpoint.
+
+Two guards keep this from making things worse. A queued catch-up is re-armed
+rather than stacked, so a burst of restarts settles into one scrape
+(`CATCHUP_DELAY_MIN`) instead of a queue of crawls that each get killed by the
+next reload. And after `3` interrupted runs in 6 hours the retry stops and
+alerts instead — at that point something is reliably killing crawls, and more
+Facebook traffic won't fix it.
 
 #### Getting the mail delivered
 

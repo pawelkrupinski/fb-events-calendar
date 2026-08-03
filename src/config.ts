@@ -37,6 +37,21 @@ const envSchema = z.object({
     .string()
     .default("true")
     .transform((v) => v.toLowerCase() !== "false"),
+  // ── Catch-up ───────────────────────────────────────────────────────────────
+  // node-cron fires from an in-process timer, so a tick that comes due while
+  // the machine is asleep (or while the server is down) is never fired and
+  // never made up. With this on, the server notices such a gap — at startup and
+  // on waking — and runs one catch-up scrape; it also retries a scheduled
+  // scrape whose process was killed mid-crawl. false disables both, leaving
+  // ALERT_STALE_HOURS to report the gap instead of closing it.
+  CATCHUP_ENABLED: z
+    .string()
+    .default("true")
+    .transform((v) => v.toLowerCase() !== "false"),
+  // How long to wait before a catch-up scrape starts. The delay is what makes a
+  // burst of restarts settle into ONE scrape: each restart re-arms the timer, so
+  // editing under `tsx watch` doesn't start a crawl that the next reload kills.
+  CATCHUP_DELAY_MIN: z.coerce.number().nonnegative().default(2),
   // ── Failure alerts ─────────────────────────────────────────────────────────
   // Where to email when a scheduled scrape fails, or when the scraper has gone
   // quiet for too long. Blank disables alerting. SMTP_* configure the sender

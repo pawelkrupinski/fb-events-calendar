@@ -3,7 +3,7 @@ import Fastify from "fastify";
 import fastifyStatic from "@fastify/static";
 import { config, ROOT } from "../config.js";
 import { migrate } from "../db.js";
-import { startCron } from "../cron.js";
+import { startCron, stopCron } from "../cron.js";
 import { registerRoutes } from "./routes.js";
 
 async function main(): Promise<void> {
@@ -21,10 +21,11 @@ async function main(): Promise<void> {
 
   await registerRoutes(app);
 
-  const task = startCron();
+  startCron();
 
   const shutdown = async () => {
-    task?.stop();
+    // Stops the schedule, the wake heartbeat, and any queued catch-up scrape.
+    stopCron();
     await app.close();
     process.exit(0);
   };

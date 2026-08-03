@@ -8,7 +8,14 @@ import {
   FbSessionError,
 } from "./scraper/run.js";
 import { sendAlertOnce, clearAlert } from "./notify.js";
-import { reapStuckRuns, lastSuccessfulRunAt } from "./db.js";
+import {
+  reapStuckRuns,
+  reapDeadRuns,
+  countInterruptedRuns,
+  lastSuccessfulRunAt,
+  lastRunStartedAt,
+} from "./db.js";
+import { parseCron, firesBetween, type CronFields } from "./schedule.js";
 import type { Source } from "./models.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -24,6 +31,8 @@ const FB_RETRY_DELAY_MS = 5 * 60_000;
 /** Alert keys — one per distinct fault, so each throttles independently. */
 const ALERT_SCRAPE_FAILED = "cron-failed";
 const ALERT_SCRAPE_STALE = "cron-stale";
+
+const nowSec = (): number => Math.floor(Date.now() / 1000);
 
 /**
  * Turn a crawl failure into an actionable alert body. Most scrape failures are
@@ -139,7 +148,17 @@ async function guarded(
  */
 async function tick(isRetry = false): Promise<void> {
   try {
-    const reaped = reapStuckRuns(Math.floor(Date.now() / 1000));
+    const ts = nowSec();
+    // Rows whose owner is gone are provably zombies, so close them at once —
+    // this catches a CLI scrape someone Ctrl-C'd, which would otherwise sit at
+    // 'running' until the age-based reaper's grace period expired. Age still
+    // backstops rows with no pid recorded.
+    const dead = reapDeadRuns(ts);
+    if (dead.length > 0)
+      console.warn(
+        `[cron] closed ${dead.length} run(s) whose process is no longer alive.`,
+      );
+    const reaped = reapStuckRuns(ts);
     if (reaped > 0)
       console.warn(`[cron] reaped ${reaped} interrupted scrape run(s).`);
     checkStaleness();
@@ -189,7 +208,16 @@ async function tick(isRetry = false): Promise<void> {
   // A clean run re-arms every fault alert, so if the same problem returns next
   // week it's reported then rather than being swallowed by a stale cooldown.
   if (ran && !failed) {
-    for (const k of ["browser-missing", "disk-full", "database", "other", "session"])
+    // Whatever gap a catch-up was queued to fill, this run just filled it.
+    cancelCatchUp();
+    for (const k of [
+      "browser-missing",
+      "disk-full",
+      "database",
+      "other",
+      "session",
+      "interrupted",
+    ])
       clearAlert(`${ALERT_SCRAPE_FAILED}:${k}`);
   }
 }
@@ -297,17 +325,223 @@ async function drainFetchQueue(): Promise<void> {
   }
 }
 
+// ── Catch-up: missed ticks and interrupted runs ──────────────────────────────
+//
+// The scheduler only fires while this process is awake and alive, and node-cron
+// never makes up a tick it missed. Two gaps follow from that, and both end the
+// same way — a scrape that should have happened didn't:
+//
+//   · the machine slept (or was off) through a scheduled tick, so it never fired
+//   · a tick fired but its process was killed mid-crawl, so it never finished
+//
+// Neither raises an error, which is exactly why they used to go unnoticed until
+// the staleness watchdog complained a day later. The machinery below closes
+// both by running one catch-up scrape once the gap is detected.
+
+/** How often the heartbeat checks whether wall-clock time ran away from us. */
+const HEARTBEAT_MS = 60_000;
+
+/**
+ * A heartbeat gap longer than this means time jumped without our timer keeping
+ * up — the machine slept or the process was suspended. Three beats' slack, so
+ * ordinary event-loop lag during a crawl never reads as a wake.
+ */
+const WAKE_GAP_MS = HEARTBEAT_MS * 3;
+
+/** Window over which repeated interruptions are counted. */
+const INTERRUPT_WINDOW_SEC = 6 * 60 * 60;
+
+/**
+ * Stop auto-retrying after this many interrupted runs inside that window. Past
+ * it, something is reliably killing crawls (a reload loop, a machine that keeps
+ * shutting down) and starting another is throwing Facebook requests at a
+ * problem that needs a person.
+ */
+const MAX_INTERRUPTED_RETRIES = 3;
+
+let schedule: CronFields | null = null;
+let heartbeat: NodeJS.Timeout | null = null;
+let lastBeatMs = 0;
+let catchUpTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Queue one catch-up scrape, `CATCHUP_DELAY_MIN` from now.
+ *
+ * The delay is load-bearing, not politeness: a pending catch-up is re-armed
+ * rather than stacked, so a burst of restarts (a `tsx watch` reload storm while
+ * someone edits a source file — the very thing that killed the run we're
+ * recovering) collapses into a single scrape once the edits stop, instead of
+ * starting a crawl that the next reload kills.
+ */
+function scheduleCatchUp(reason: string): void {
+  if (running) {
+    console.log(`[cron] ${reason}, but a scrape is already in flight — leaving it to run.`);
+    return;
+  }
+  const delayMs = config.CATCHUP_DELAY_MIN * 60_000;
+  if (catchUpTimer) clearTimeout(catchUpTimer);
+  console.warn(
+    `[cron] ${reason} — running a catch-up scrape in ` +
+      `${config.CATCHUP_DELAY_MIN} min.`,
+  );
+  catchUpTimer = setTimeout(() => {
+    catchUpTimer = null;
+    void tick();
+  }, delayMs);
+}
+
+/** Drop a pending catch-up — the gap it was queued to fill has been filled. */
+function cancelCatchUp(): void {
+  if (!catchUpTimer) return;
+  clearTimeout(catchUpTimer);
+  catchUpTimer = null;
+}
+
+/**
+ * Close out runs killed with their process, and retry the scheduled crawl if
+ * one of them was a cron run. Returns how many rows were closed.
+ *
+ * The retry is a resume in all but name. Sources are crawled stalest-first and
+ * each is stamped the moment it completes, so the ones the killed run got
+ * through now sort last and the ones it never reached sort first; events are
+ * persisted as they stream in, not at the end. The retry therefore continues
+ * roughly where the kill happened rather than repeating the whole crawl —
+ * which is also why there's nothing to checkpoint: the DB already is the
+ * checkpoint.
+ *
+ * Only meaningful at startup: a cron crawl runs inside this process, so the
+ * only thing that can interrupt one is the process itself dying.
+ */
+export function resumeInterruptedRuns(nowTs = nowSec()): number {
+  let reaped;
+  try {
+    reaped = reapDeadRuns(nowTs);
+  } catch (err) {
+    console.error("[cron] could not check for interrupted runs:", err);
+    return 0;
+  }
+  if (reaped.length === 0) return 0;
+  for (const r of reaped)
+    console.warn(
+      `[cron] run ${r.id} (${r.kind}, started ` +
+        `${new Date(r.startedAt * 1000).toLocaleString()}) was interrupted — ` +
+        "its process is gone.",
+    );
+  if (!reaped.some((r) => r.kind === "cron")) return reaped.length;
+
+  // Interruptions are counted by when the run STARTED, so the count measures
+  // recent kill activity rather than how long a corpse sat unreaped — a crawl
+  // killed days ago is history, not evidence of a problem now. The rows just
+  // reaped are already in that count if they started inside the window; the
+  // floor covers the ones that didn't, so we never report fewer interruptions
+  // than we're currently acting on.
+  const windowHours = INTERRUPT_WINDOW_SEC / 3600;
+  const justReaped = reaped.filter((r) => r.kind === "cron").length;
+  const recent = Math.max(
+    justReaped,
+    countInterruptedRuns("cron", nowTs - INTERRUPT_WINDOW_SEC),
+  );
+  if (recent > MAX_INTERRUPTED_RETRIES) {
+    void sendAlertOnce(
+      `${ALERT_SCRAPE_FAILED}:interrupted`,
+      "Facebook scrapes keep being interrupted — not retrying any more",
+      `${recent} scheduled scrapes have been killed mid-crawl in the last ` +
+        `${windowHours} hours, so the automatic retry has ` +
+        "stopped to avoid hammering Facebook.\n\n" +
+        "Something is reliably killing the server mid-run — a restart loop, a " +
+        "machine shutting down, or an out-of-memory kill. Check the server log " +
+        "around the times above.",
+    );
+    return reaped.length;
+  }
+  scheduleCatchUp(
+    recent > 1
+      ? `a scheduled scrape was interrupted (${recent} in the last ${windowHours}h)`
+      : "a scheduled scrape was interrupted",
+  );
+  return reaped.length;
+}
+
+/**
+ * Catch up on a tick that came due while this process wasn't running. Measured
+ * from the last run the scheduler actually STARTED: that's the newest proof it
+ * fired, so anything the schedule owed since then was owed to a machine that
+ * was off, asleep, or between restarts.
+ */
+function catchUpOnStart(): void {
+  if (!schedule) return;
+  const last = lastRunStartedAt("cron");
+  // Never scraped: the first scheduled tick will do it, and a fresh install
+  // shouldn't start a crawl the moment the server comes up.
+  if (last === null) return;
+  if (!firesBetween(schedule, last * 1000, Date.now())) return;
+  scheduleCatchUp("a scheduled scrape came due while the server was down");
+}
+
+/**
+ * Watch for the wall clock jumping ahead of our timer, which is what sleeping
+ * looks like from inside the process, and catch up if a tick was due during the
+ * gap. Unref'd so it never holds the process open on its own.
+ */
+function startHeartbeat(): void {
+  lastBeatMs = Date.now();
+  heartbeat = setInterval(() => {
+    const now = Date.now();
+    const since = lastBeatMs;
+    const gap = now - since;
+    lastBeatMs = now;
+    if (gap < WAKE_GAP_MS) return;
+    console.warn(
+      `[cron] woke after a ${Math.round(gap / 60_000)} min gap — ` +
+        "the machine was probably asleep.",
+    );
+    if (!schedule || !firesBetween(schedule, since, now)) return;
+    scheduleCatchUp("a scheduled scrape was missed while the machine slept");
+  }, HEARTBEAT_MS);
+  heartbeat.unref?.();
+}
+
 /**
  * Start the in-process scheduler if CRON_ENABLED. The recurring crawl is driven
  * by {@link fbClient} (it owns the frequency, set from config.CRON_SCHEDULE);
  * each tick runs our full scrape with the dead-session retry + alerting. Returns
  * the task handle (or null when disabled / schedule invalid) so the server can
  * stop it.
+ *
+ * Unless CATCHUP_ENABLED is off, this also recovers the two gaps the scheduler
+ * can't see on its own — a run killed with its process, and a tick missed while
+ * the machine slept or the server was down.
  */
 export function startCron(): ScheduledTask | null {
   if (!config.CRON_ENABLED) {
     console.log("[cron] disabled (CRON_ENABLED=false)");
     return null;
   }
-  return fbClient.start(() => tick());
+  const task = fbClient.start(() => tick());
+  if (!config.CATCHUP_ENABLED) {
+    console.log("[cron] catch-up disabled (CATCHUP_ENABLED=false)");
+    return task;
+  }
+  // Parsed once: the heartbeat consults it every minute, and a schedule we
+  // can't read should say so at startup rather than on every beat.
+  schedule = parseCron(config.CRON_SCHEDULE);
+  if (!schedule)
+    console.warn(
+      `[cron] could not parse "${config.CRON_SCHEDULE}" for catch-up — missed ` +
+        "ticks won't be made up. ALERT_STALE_HOURS still reports the gap.",
+    );
+  resumeInterruptedRuns();
+  catchUpOnStart();
+  startHeartbeat();
+  return task;
+}
+
+/** Stop the scheduler, the wake heartbeat, and any queued catch-up scrape. */
+export function stopCron(): void {
+  if (heartbeat) {
+    clearInterval(heartbeat);
+    heartbeat = null;
+  }
+  cancelCatchUp();
+  fbClient.stop();
 }
