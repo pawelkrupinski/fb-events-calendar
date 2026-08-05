@@ -241,9 +241,10 @@ function reconcileRefresh(results: RefreshResult[], nowTs: number): void {
  * Crawl the given sources via {@link fbClient} and upsert their events. Returns
  * events upserted.
  *
- * The client opens ONE shared browser session and drives the crawl (concurrency,
- * throttle back-off, pacing, logged-out check); this function supplies the
- * DB-backed wiring through the client's listener:
+ * The client owns the browser and drives the crawl (concurrency, throttle
+ * back-off, pacing, logged-out check, and restarting a browser that dies
+ * mid-crawl); this function supplies the DB-backed wiring through the client's
+ * listener:
  *
  * Persistence streams continuously: the listener pushes parsed events and
  * past-event ids into {@link BatchSink}s the moment the client reports them, and

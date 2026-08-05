@@ -123,15 +123,29 @@ describe("classifyFailure", () => {
     expect(hint).toContain("playwright install");
   });
 
+  it("recognises a browser that died mid-crawl and points at memory", async () => {
+    // The verbatim message from the scrape that died 24 minutes in, when
+    // headless Chromium exited under memory pressure without a crash report.
+    const classify = await load();
+    const { key, hint } = classify(
+      new Error(
+        "browserContext.newPage: Target page, context or browser has been closed",
+      ),
+    );
+    expect(key).toBe("browser-died");
+    expect(hint).toContain("memory");
+  });
+
   it("gives distinct keys to distinct faults so cooldowns don't collide", async () => {
     const classify = await load();
     const keys = [
       new Error("ENOSPC: no space left on device"),
       new Error("SQLITE_BUSY: database is locked"),
+      new Error("FbClient: the browser died 3 times in one crawl (limit 2)."),
       new Error("something nobody predicted"),
     ].map((e) => classify(e).key);
 
-    expect(new Set(keys).size).toBe(3);
+    expect(new Set(keys).size).toBe(4);
   });
 
   it("still classifies a non-Error throw without blowing up", async () => {

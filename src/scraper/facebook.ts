@@ -100,6 +100,33 @@ export async function openSession(): Promise<BrowserSession> {
 }
 
 /**
+ * True if `err` is Playwright telling us the browser (or the context/page it
+ * owns) died under us, rather than an ordinary page-level failure.
+ *
+ * Headless Chromium can exit silently mid-crawl — under memory pressure it has
+ * left no crash report at all — and every call afterwards fails with one of
+ * these messages. They mean "this browser is gone, get a new one", which is
+ * categorically different from a slow page or a stripped response, so callers
+ * must not fold them into their usual best-effort error handling: doing so
+ * turns a dead browser into a source that quietly reports zero events.
+ */
+export function isBrowserGone(err: unknown): boolean {
+  const msg = (err as Error)?.message ?? String(err);
+  return (
+    /Target (page, context or browser )?(has been )?closed/i.test(msg) ||
+    /(Browser|Browser context|Page) (has been |is )?closed/i.test(msg) ||
+    /browser has (been )?(disconnected|closed)/i.test(msg) ||
+    /Target crashed/i.test(msg) ||
+    /(Protocol error|Connection).*(closed|disconnected)/i.test(msg)
+  );
+}
+
+/** Close a page without letting a dead browser mask the real error. */
+async function closeQuietly(page: { close: () => Promise<void> }): Promise<void> {
+  await page.close().catch(() => {});
+}
+
+/**
  * Verify the injected cookies actually produce a logged-in session. Facebook
  * serves the email/password login form at the site root when logged out, so we
  * load it once and check for that form. Cheap insurance: an expired `xs` cookie
@@ -118,7 +145,7 @@ export async function isLoggedIn(context: BrowserContext): Promise<boolean> {
     // session renders the feed shell with no such field.
     return !/name="pass"/i.test(html);
   } finally {
-    await page.close();
+    await closeQuietly(page);
   }
 }
 
@@ -788,6 +815,7 @@ export async function scrapeSource(
         await collectEventIds(page, eventsUrl(source), 40, `${tag} tab`, true),
       );
     } catch (err) {
+      if (isBrowserGone(err)) throw err;
       errors.push(`events-tab: ${(err as Error).message}`);
     }
     const tabCount = stubMap.size;
@@ -795,6 +823,7 @@ export async function scrapeSource(
     try {
       merge(await collectEventIds(page, feedUrl(source), 30, `${tag} feed`));
     } catch (err) {
+      if (isBrowserGone(err)) throw err;
       errors.push(`feed: ${(err as Error).message}`);
     }
     const feedOnly = stubMap.size - tabCount;
@@ -880,6 +909,7 @@ export async function scrapeSource(
           logStep(tag, `  ↳ no start time found`);
         }
       } catch (err) {
+        if (isBrowserGone(err)) throw err;
         errors.push(`event(${stub.id}): ${(err as Error).message}`);
         consecutiveFails++;
         logStep(tag, `  ↳ error: ${(err as Error).message}`);
@@ -901,10 +931,15 @@ export async function scrapeSource(
     const throttled = fresh.length >= 3 && parsed === 0;
     return { source, sourceType, events, pastIds, errors, throttled };
   } catch (err) {
+    // A dead browser is the caller's problem, not this source's: nothing we
+    // report about this source would be true, and every later source would fail
+    // the same way. Throw so the client can restart the browser and retry.
+    // Whatever we already streamed via onEvent/onPast is safely persisted.
+    if (isBrowserGone(err)) throw err;
     errors.push(`load: ${(err as Error).message}`);
     return { source, sourceType, events, pastIds, errors, throttled: false };
   } finally {
-    await page.close();
+    await closeQuietly(page);
   }
 }
 
@@ -1030,8 +1065,11 @@ export async function refreshEvent(
       pastIds,
     };
   } catch (err) {
+    // As in scrapeSource: a dead browser says nothing about this event, so let
+    // it out rather than recording a bogus "error" verdict against the row.
+    if (isBrowserGone(err)) throw err;
     return { ...base(), status: "error", message: (err as Error).message };
   } finally {
-    await page.close();
+    await closeQuietly(page);
   }
 }

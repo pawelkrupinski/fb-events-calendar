@@ -54,6 +54,17 @@ export function classifyFailure(err: unknown): { key: string; hint: string } {
         "install chromium` in the project directory.",
     };
   }
+  if (/the browser died \d+ times|Target (page, context or browser )?(has been )?closed/i.test(msg)) {
+    return {
+      key: "browser-died",
+      hint:
+        "Headless Chromium kept dying mid-crawl. A crawl already restarts the " +
+        "browser and retries the source it died on, so reaching this means the " +
+        "machine couldn't hold a browser up at all.\n\nFix: check free memory " +
+        "and swap (a long crawl on battery with Spotlight re-indexing has done " +
+        "it before), free some space, and re-run `npm run scrape`.",
+    };
+  }
   if (/ENOSPC|no space left/i.test(msg)) {
     return { key: "disk-full", hint: "The disk is full — free some space and re-run." };
   }

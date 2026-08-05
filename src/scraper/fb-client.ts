@@ -1,4 +1,5 @@
 import cron, { type ScheduledTask } from "node-cron";
+import type { BrowserContext } from "playwright";
 import { fbCookies } from "../config.js";
 import type { AppEvent, SourceType } from "../models.js";
 import {
@@ -7,6 +8,8 @@ import {
   refreshEvent,
   sourcePause,
   isLoggedIn,
+  isBrowserGone,
+  type BrowserSession,
   type RefreshResult,
   type SourceResult,
   type StoredEventRef,
@@ -51,6 +54,137 @@ export class FbSessionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "FbSessionError";
+  }
+}
+
+/**
+ * Owns the browser a crawl runs on, and keeps it alive across the crawl.
+ *
+ * A full crawl drives one headless Chromium for 20+ minutes over dozens of
+ * Facebook pages, and Chromium has died silently partway through — no crash
+ * report, no OS kill, just a browser that answers "target closed" to everything
+ * after. Before this, that ended the crawl: the remaining sources all failed on
+ * `newPage`, the run was recorded as an error, and the calendar quietly stopped
+ * updating until someone noticed.
+ *
+ * So the crawl no longer assumes one browser lasts. This keeper hands out the
+ * live context, replaces the browser when it dies and retries the work that
+ * died with it, and — since the deaths follow long single-browser runs —
+ * retires the browser every `recycleAfter` units of work before it gets that
+ * far. Restarts are budgeted: recovering from a one-off death is worth a
+ * second, but a machine that can't hold a browser up should fail loudly rather
+ * than thrash through thirty more sources.
+ */
+class SessionKeeper {
+  private session: BrowserSession | null = null;
+  /** Bumped on every swap, so a caller can tell "the browser I used" from "the current one". */
+  private gen = 0;
+  /** In-flight swap, if any — concurrent callers ride along instead of stacking browsers. */
+  private swapping: Promise<void> | null = null;
+  /** Units of work run on the current browser (channels crawled, events re-checked). */
+  private used = 0;
+  /** Callers currently driving a page — a deliberate recycle waits for zero. */
+  private inUse = 0;
+  private _restarts = 0;
+
+  constructor(
+    private readonly recycleAfter: number,
+    private readonly maxRestarts: number,
+  ) {}
+
+  /** How many times a dead browser had to be replaced. */
+  get restarts(): number {
+    return this._restarts;
+  }
+
+  async open(): Promise<void> {
+    this.session = await openSession();
+  }
+
+  /** The live context. Only valid between {@link open} and {@link close}. */
+  get context(): BrowserContext {
+    if (!this.session) throw new Error("FbClient: no browser session is open");
+    return this.session.context;
+  }
+
+  async close(): Promise<void> {
+    const session = this.session;
+    this.session = null;
+    await session?.close().catch(() => {});
+  }
+
+  /**
+   * Run one unit of work on the live browser. If the browser dies mid-call,
+   * replace it and retry the work once on the fresh one; anything else (and a
+   * second death on the same unit) is the caller's to handle.
+   */
+  async run<T>(
+    label: string,
+    fn: (context: BrowserContext) => Promise<T>,
+  ): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      await this.recycleIfDue();
+      const context = this.context;
+      const gen = this.gen;
+      this.used++;
+      this.inUse++;
+      try {
+        return await fn(context);
+      } catch (err) {
+        if (!isBrowserGone(err)) throw err;
+        console.warn(
+          `[fb-client] the browser died during ${label}: ${(err as Error).message}`,
+        );
+        // Replace it even on the last attempt — whatever comes next needs a
+        // live browser, and this is where the restart budget is enforced.
+        await this.replace(gen);
+        if (attempt >= 1) throw err;
+        console.warn(`[fb-client] retrying ${label} on a fresh browser`);
+      } finally {
+        this.inUse--;
+      }
+    }
+  }
+
+  /** Retire a browser that has done enough work, before it dies on its own. */
+  private async recycleIfDue(): Promise<void> {
+    if (this.recycleAfter <= 0 || this.used < this.recycleAfter) return;
+    // Never pull the browser out from under a concurrent worker; whoever
+    // arrives here next with nothing else in flight does the honours.
+    if (this.inUse > 0) return;
+    console.log(
+      `[fb-client] retiring the browser after ${this.used} unit(s) of work to keep its memory bounded`,
+    );
+    await this.replace(this.gen, true);
+  }
+
+  /**
+   * Swap in a fresh browser, unless someone already replaced the one the caller
+   * was using (`gen`) or a swap is already under way — in which case await that.
+   */
+  private async replace(gen: number, deliberate = false): Promise<void> {
+    if (this.swapping) return this.swapping;
+    if (gen !== this.gen) return; // already replaced by someone else
+    if (!deliberate && ++this._restarts > this.maxRestarts) {
+      throw new Error(
+        `FbClient: the browser died ${this._restarts} times in one crawl (limit ` +
+          `${this.maxRestarts}). The machine likely can't sustain a crawl right ` +
+          "now — check memory pressure and free space, then re-run.",
+      );
+    }
+    this.swapping = (async () => {
+      const old = this.session;
+      this.session = null;
+      await old?.close().catch(() => {});
+      this.session = await openSession();
+      this.gen++;
+      this.used = 0;
+    })();
+    try {
+      await this.swapping;
+    } finally {
+      this.swapping = null;
+    }
   }
 }
 
@@ -131,6 +265,12 @@ export interface CrawlSummary {
   throttled: boolean;
   /** How many stored events the freshness pass re-visited. */
   refreshed: number;
+  /**
+   * How many times a dead browser had to be replaced mid-crawl. Non-zero means
+   * the crawl still completed, but the machine is struggling to hold Chromium
+   * up — worth watching before it becomes a failed run.
+   */
+  browserRestarts: number;
 }
 
 export interface FbClientOptions {
@@ -156,6 +296,23 @@ export interface FbClientOptions {
    * Facebook. A scheduled crawl resumes where this one left off next time.
    */
   throttleLimit?: number;
+  /**
+   * Restart the browser after this many channels (default 8; 0 disables).
+   *
+   * A full crawl keeps one Chromium alive for 20+ minutes across dozens of
+   * heavyweight Facebook pages, and its memory only ever grows. Retiring it
+   * periodically costs about a second per restart and keeps the crawl well
+   * clear of the pressure that has killed it outright — see
+   * {@link FbClientOptions.maxBrowserRestarts}.
+   */
+  recycleAfter?: number;
+  /**
+   * How many times a crawl may replace a dead browser before giving up
+   * (default 3). Restarting recovers a one-off death; needing it over and over
+   * means the machine can't sustain a crawl right now, and thrashing through
+   * the remaining channels would just be a slower failure.
+   */
+  maxBrowserRestarts?: number;
 }
 
 export class FbClient {
@@ -166,6 +323,8 @@ export class FbClient {
   private readonly frequency?: string;
   private readonly concurrency: number;
   private readonly throttleLimit: number;
+  private readonly recycleAfter: number;
+  private readonly maxBrowserRestarts: number;
   private task: ScheduledTask | null = null;
   private _running = false;
 
@@ -177,6 +336,8 @@ export class FbClient {
     this.frequency = opts.frequency;
     this.concurrency = opts.concurrency ?? 1;
     this.throttleLimit = opts.throttleLimit ?? 2;
+    this.recycleAfter = opts.recycleAfter ?? 8;
+    this.maxBrowserRestarts = opts.maxBrowserRestarts ?? 3;
   }
 
   /** The configured channel set (groups followed by organizers). */
@@ -204,10 +365,16 @@ export class FbClient {
    * known-id set; pass overrides to crawl a different set (e.g. only newly-added
    * sources, or a single organizer on demand) or persist via a different sink.
    *
-   * Opens ONE shared logged-in browser session for the whole batch and drives it
-   * with {@link FbClientOptions.concurrency} workers pulling from a shared queue,
+   * Opens ONE shared logged-in browser session and drives it with
+   * {@link FbClientOptions.concurrency} workers pulling from a shared queue,
    * each owning its own page. Channels are crawled in the order given — order
    * them yourself (e.g. stalest first) before passing them in.
+   *
+   * The browser is not assumed to survive the crawl: it's retired every
+   * {@link FbClientOptions.recycleAfter} channels, and replaced (with the
+   * interrupted channel retried once) if it dies on its own — see
+   * {@link SessionKeeper}. A channel skipped after two deaths is left unstamped
+   * so the next crawl picks it up first.
    *
    * @throws {FbSessionError} if FB cookies are configured but the session is
    * logged out (an expired FB_XS is the usual culprit) — otherwise every channel
@@ -230,6 +397,7 @@ export class FbClient {
     let pastCount = 0;
     let throttledCount = 0;
     let refreshedCount = 0;
+    let browserRestarts = 0;
     let aborted = false;
     let next = 0; // index of the next channel to claim (shared across workers)
 
@@ -240,10 +408,11 @@ export class FbClient {
     // below still catches a dead session.
     await ensureFreshSession();
 
-    const session = await openSession();
+    const keeper = new SessionKeeper(this.recycleAfter, this.maxBrowserRestarts);
+    await keeper.open();
     try {
       // Fail fast if auth cookies are configured but the session is logged out.
-      if (fbCookies() && !(await isLoggedIn(session.context))) {
+      if (fbCookies() && !(await isLoggedIn(keeper.context))) {
         throw new FbSessionError(
           "Facebook session is not logged in — FB_XS has likely expired. Refresh " +
             "FB_C_USER/FB_XS (and optionally FB_DATR/FB_SB/FB_FR) in .env from a " +
@@ -260,22 +429,42 @@ export class FbClient {
           if (i >= channels.length) return;
           const ch = channels[i];
 
-          const res = await scrapeSource(
-            session.context,
-            ch.url,
-            ch.type,
-            nowTs,
-            known,
-            refetch,
-            (id) => {
-              pastCount++;
-              listener?.onPast?.(id);
-            },
-            (ev) => {
-              eventsCount++;
-              listener?.onEvent?.(ev);
-            },
-          );
+          // A channel the browser died on twice is skipped rather than
+          // reported: nothing we'd say about it is true, and leaving it
+          // unstamped keeps it at the front of the next crawl's queue. Note
+          // that a retried channel re-streams whatever it had already found —
+          // harmless, since events are upserted by id.
+          let res: SourceResult;
+          try {
+            res = await keeper.run(`[${ch.type}] ${ch.url}`, (context) =>
+              scrapeSource(
+                context,
+                ch.url,
+                ch.type,
+                nowTs,
+                known,
+                refetch,
+                (id) => {
+                  pastCount++;
+                  listener?.onPast?.(id);
+                },
+                (ev) => {
+                  eventsCount++;
+                  listener?.onEvent?.(ev);
+                },
+              ),
+            );
+          } catch (err) {
+            // Out of restart budget (or the browser wouldn't launch) — that's
+            // fatal for the crawl, so let it out. Anything else cost us just
+            // this one channel.
+            if (!isBrowserGone(err)) throw err;
+            const msg = `${ch.url}: the browser died twice here; skipping this source`;
+            console.warn(`      ! ${msg}`);
+            listener?.onError?.(msg);
+            if (!aborted && next < channels.length) await sourcePause();
+            continue;
+          }
           console.log(`  • [${ch.type}] ${ch.url} → ${res.events.length} event(s)`);
           for (const e of res.errors) {
             console.warn(`      ! ${e}`);
@@ -311,7 +500,25 @@ export class FbClient {
       if (refs.length > 0 && throttledCount === 0) {
         console.log(`Re-checking ${refs.length} stored event(s) for changes…`);
         for (const ref of refs) {
-          const res = await refreshEvent(session.context, ref, nowTs);
+          // Best-effort by design: the channels are already crawled and
+          // persisted, so a browser that can't be kept alive for the re-check
+          // ends the pass rather than the crawl. The rest stay due and get
+          // re-checked next time.
+          let res: RefreshResult;
+          try {
+            res = await keeper.run(`re-check of event ${ref.fbid}`, (context) =>
+              refreshEvent(context, ref, nowTs),
+            );
+          } catch (err) {
+            console.warn(
+              `⚠ Stopping the freshness re-check after ${refreshedCount} of ` +
+                `${refs.length} event(s): ${(err as Error).message}`,
+            );
+            listener?.onError?.(
+              `freshness re-check stopped early: ${(err as Error).message}`,
+            );
+            break;
+          }
           refreshedCount++;
           listener?.onRefresh?.(res);
           await sourcePause(1500, 3500);
@@ -323,9 +530,15 @@ export class FbClient {
         );
       }
     } finally {
-      await session.close();
+      browserRestarts = keeper.restarts;
+      await keeper.close();
       this._running = false;
     }
+
+    if (browserRestarts > 0)
+      console.warn(
+        `⚠ The browser had to be restarted ${browserRestarts} time(s) during this crawl.`,
+      );
 
     const summary: CrawlSummary = {
       channels,
@@ -333,6 +546,7 @@ export class FbClient {
       pastIds: pastCount,
       throttled: throttledCount > 0,
       refreshed: refreshedCount,
+      browserRestarts,
     };
     await listener?.onCrawlComplete?.(summary);
     return summary;
