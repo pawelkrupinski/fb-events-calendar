@@ -384,7 +384,22 @@ export class FbClient {
     if (this._running) {
       throw new Error("FbClient: a crawl is already in progress");
     }
+    // The flag is raised and lowered here, around the whole crawl, rather than
+    // inside it: the body's own try/finally only starts once the browser is
+    // open, so anything that threw before that (a missing Playwright browser,
+    // a browser that won't launch, a channel/known-id lookup that failed) used
+    // to leave the client permanently "running" — every later crawl, cron ticks
+    // included, then died with "a crawl is already in progress".
     this._running = true;
+    try {
+      return await this.crawl(input);
+    } finally {
+      this._running = false;
+    }
+  }
+
+  /** The body of {@link crawlOnce}, run under its in-flight lock. */
+  private async crawl(input: FbCrawlInput): Promise<CrawlSummary> {
     const nowTs = input.nowTs ?? Math.floor(Date.now() / 1000);
     const listener = input.listener ?? this.listener;
     const channels = await this.resolveChannels(input.channels ?? this.channels());
@@ -532,7 +547,6 @@ export class FbClient {
     } finally {
       browserRestarts = keeper.restarts;
       await keeper.close();
-      this._running = false;
     }
 
     if (browserRestarts > 0)

@@ -26,6 +26,10 @@ interface FakeSession {
 const sessions: FakeSession[] = [];
 /** Per-channel-URL behaviour, consumed one call at a time. */
 let scrapeBehaviour: (url: string, call: number) => void = () => {};
+/** Runs on every browser launch; may throw to simulate one that won't start. */
+let openBehaviour: (launch: number) => void = () => {};
+/** Launch attempts so far, including ones openBehaviour rejected. */
+let launches = 0;
 /** How many times each channel URL was scraped. */
 let calls: Map<string, number>;
 
@@ -40,6 +44,7 @@ vi.mock("../src/scraper/facebook.js", async (importOriginal) => {
     // wording, every recovery path below would silently stop engaging.
     isBrowserGone: actual.isBrowserGone,
     openSession: async () => {
+      openBehaviour(++launches); // may throw: the browser won't launch
       const session: FakeSession = {
         context: { id: sessions.length + 1 },
         close: vi.fn(async () => {}),
@@ -84,6 +89,8 @@ beforeEach(() => {
   sessions.length = 0;
   calls = new Map();
   scrapeBehaviour = () => {};
+  openBehaviour = () => {};
+  launches = 0;
 });
 
 describe("surviving a dead browser", () => {
@@ -167,6 +174,39 @@ describe("surviving a dead browser", () => {
     expect(summary.channels).toHaveLength(5);
     // Every channel crawled exactly once, across three browsers.
     expect([...calls.values()]).toEqual([1, 1, 1, 1, 1]);
+  });
+
+  it("stays usable after a crawl that fails before the browser is open", async () => {
+    // The failure that prompted this: Playwright's browser was missing, so the
+    // launch threw — and because the in-flight flag was only cleared by the
+    // crawl body's own finally (which starts after the launch), the client
+    // stayed "running" forever. Every later cron tick then failed with "a crawl
+    // is already in progress" instead of retrying, and the calendar went stale.
+    openBehaviour = (launch) => {
+      if (launch === 1) throw new Error("Executable doesn't exist at …/chrome");
+    };
+    const client = new FbClient({ recycleAfter: 0 });
+    await expect(client.crawlOnce({ channels: channels("a") })).rejects.toThrow(
+      /Executable doesn't exist/,
+    );
+    expect(client.running).toBe(false);
+
+    // The next crawl gets to run, rather than tripping the in-flight guard.
+    const summary = await client.crawlOnce({ channels: channels("a") });
+    expect(summary.channels).toHaveLength(1);
+    expect(calls.get("a")).toBe(1);
+  });
+
+  it("releases the in-flight lock when preparing the crawl throws", async () => {
+    // Same hazard, earlier still: resolving the channel list (a DB read, in the
+    // app) throws before anything is opened.
+    const client = new FbClient({ recycleAfter: 0 });
+    await expect(
+      client.crawlOnce({
+        channels: () => Promise.reject(new Error("database is locked")),
+      }),
+    ).rejects.toThrow(/database is locked/);
+    expect(client.running).toBe(false);
   });
 
   it("ends the freshness pass, not the crawl, when the browser can't be kept up", async () => {
