@@ -13,6 +13,7 @@ const {
   markEventChecked,
   markEventMissed,
   deleteEventIfMissing,
+  deleteEvent,
   foldAliasEvent,
   eventsInRange,
   setEventTags,
@@ -228,5 +229,27 @@ describe("foldAliasEvent", () => {
 
   it("is a no-op when the alias isn't stored", () => {
     expect(foldAliasEvent("nope", "occ")).toBe(false);
+  });
+});
+
+describe("deleteEvent", () => {
+  it("drops the event and everything hanging off it, with no miss counter", () => {
+    // What a cancelled event needs: Facebook states the cancellation outright
+    // on a page that parsed fine, so unlike a page that came back empty (which
+    // is also what throttling looks like) there is nothing to corroborate.
+    upsertEvents([
+      makeEvent({ fbid: "cancelled", title: "Ognisko" }),
+      makeEvent({ fbid: "keeper", title: "Kajaki" }),
+    ]);
+    setEventTags("cancelled", ["taniec"]);
+
+    expect(deleteEvent("cancelled")).toBe(true);
+    const d = getDb();
+    expect(d.prepare(`SELECT fbid FROM events`).all()).toEqual([{ fbid: "keeper" }]);
+    expect(d.prepare(`SELECT fbid FROM event_tags`).all()).toEqual([]);
+  });
+
+  it("reports nothing removed for an id it doesn't hold", () => {
+    expect(deleteEvent("never-stored")).toBe(false);
   });
 });

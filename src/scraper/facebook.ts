@@ -215,6 +215,12 @@ export interface SourceResult {
    * returned here for per-source reporting.
    */
   pastIds: string[];
+  /**
+   * fbids of events fetched this run that Facebook has marked cancelled.
+   * Streamed via the `onCancelled` callback as each is spotted; kept out of
+   * {@link events} so a cancelled date is never stored.
+   */
+  cancelledIds: string[];
   errors: string[];
   /**
    * True when the source clearly listed events (≥3 links) but none of the
@@ -502,6 +508,29 @@ export function parseEventPage(
   };
 }
 
+/**
+ * Whether the event page currently open is for a CANCELLED event.
+ *
+ * Facebook keeps a cancelled event's page fully intact — title, date, location
+ * and cover all still parse — and marks it only with `"is_canceled":true` in the
+ * embedded JSON (plus a visible "This event was canceled." notice). So nothing
+ * else in {@link parseEventPage} can tell the two apart: without this check a
+ * cancelled event looks exactly like a live one and sits in the calendar until
+ * its date passes.
+ *
+ * The JSON key is Facebook's own, not UI copy, so this doesn't depend on the
+ * account's interface language — the Polish session that prompted this still
+ * served the English key (and, oddly, an English notice).
+ *
+ * The flag describes ONLY the occurrence whose page was served: the
+ * `comet_neighboring_siblings` entries carry `is_past` but no cancellation
+ * state, so one cancelled date of a recurring series says nothing about its
+ * other dates. Callers must apply it to the canonical id alone.
+ */
+export function isEventCancelled(html: string): boolean {
+  return /"is_canceled":\s*true/.test(html);
+}
+
 // ── Multi-date events ────────────────────────────────────────────────────────
 
 /** One date of a multi-date event: its own FB event id, url and timestamps. */
@@ -785,10 +814,12 @@ export async function scrapeSource(
   refetchIds: Set<string> = new Set(),
   onPast: (id: string) => void = () => {},
   onEvent: (ev: AppEvent) => void = () => {},
+  onCancelled: (id: string) => void = () => {},
 ): Promise<SourceResult> {
   const errors: string[] = [];
   const events: AppEvent[] = [];
   const pastIds: string[] = [];
+  const cancelledIds: string[] = [];
   const tag = sourceTag(source);
   const page = await context.newPage();
 
@@ -870,6 +901,7 @@ export async function scrapeSource(
         // which redirects to the next occurrence. Storing that under the root
         // would create a duplicate row whose date drifts as the series advances.
         const canonicalId = canonicalEventId(page.url()) ?? stub.id;
+        const cancelled = isEventCancelled(html);
         const ev = parseEventPage(
           html,
           docTitle,
@@ -892,7 +924,14 @@ export async function scrapeSource(
             // Skip dates that have already ended (use end time when known,
             // otherwise the start time) — we only surface upcoming events.
             // Remember the id so the next run won't re-fetch this detail page.
-            if ((occ.endTs ?? occ.startTs) < nowTs) {
+            // Cancellation is known only for the date Facebook actually
+            // served, so it's applied to that occurrence and no other.
+            if (cancelled && occ.fbid === ev.fbid) {
+              errors.push(`event(${occ.fbid}): cancelled, skipped`);
+              cancelledIds.push(occ.fbid);
+              onCancelled(occ.fbid); // stream to the shared sink right away
+              logStep(tag, `  ↳ "${occ.title}" is cancelled, skipped`);
+            } else if ((occ.endTs ?? occ.startTs) < nowTs) {
               errors.push(`event(${occ.fbid}): in the past, skipped`);
               pastIds.push(occ.fbid);
               onPast(occ.fbid); // stream to the shared sink right away
@@ -922,14 +961,18 @@ export async function scrapeSource(
         break;
       }
     }
-    logStep(tag, `▪ done: ${events.length} new, ${pastIds.length} past`);
+    logStep(
+      tag,
+      `▪ done: ${events.length} new, ${pastIds.length} past` +
+        (cancelledIds.length > 0 ? `, ${cancelledIds.length} cancelled` : ""),
+    );
 
     // Throttle signal: we tried to fetch new events but every one came back
     // unparseable. Gauge on parse success, not kept events, so a source whose
     // events are all in the past (parsed fine, just filtered) isn't misread as
     // throttled. An all-known source (no fresh events) reads as done, not throttled.
     const throttled = fresh.length >= 3 && parsed === 0;
-    return { source, sourceType, events, pastIds, errors, throttled };
+    return { source, sourceType, events, pastIds, cancelledIds, errors, throttled };
   } catch (err) {
     // A dead browser is the caller's problem, not this source's: nothing we
     // report about this source would be true, and every later source would fail
@@ -937,7 +980,7 @@ export async function scrapeSource(
     // Whatever we already streamed via onEvent/onPast is safely persisted.
     if (isBrowserGone(err)) throw err;
     errors.push(`load: ${(err as Error).message}`);
-    return { source, sourceType, events, pastIds, errors, throttled: false };
+    return { source, sourceType, events, pastIds, cancelledIds, errors, throttled: false };
   } finally {
     await closeQuietly(page);
   }
@@ -962,6 +1005,8 @@ export type RefreshStatus =
   | "alias"
   /** No event on the page: it has been deleted (or we're being throttled). */
   | "gone"
+  /** The page is intact but Facebook has marked this date cancelled. */
+  | "cancelled"
   /** The fetch itself failed; tells us nothing about the event. */
   | "error";
 
@@ -971,6 +1016,14 @@ export interface RefreshResult {
   status: RefreshStatus;
   /** For "alias": the id Facebook served instead. */
   canonicalId?: string;
+  /**
+   * The occurrence the page belongs to, when Facebook has marked it cancelled.
+   * Equals {@link fbid} for a "cancelled" verdict; on an "alias" verdict it's
+   * the canonical id we were redirected to — the series root is fine, but the
+   * date it resolves to is off. Either way this id must be removed and never
+   * re-stored, and it's kept out of {@link events} here.
+   */
+  cancelledId?: string;
   /**
    * EVERY occurrence read off the page (canonical event + its siblings),
    * upcoming and past alike. Past ones are included so a caller holding a row
@@ -1057,12 +1110,31 @@ export async function refreshEvent(
     const pastIds = events
       .filter((occ) => (occ.endTs ?? occ.startTs) < nowTs)
       .map((occ) => occ.fbid);
+
+    // A cancelled date is withheld from `events` whichever id led us here, so
+    // the caller's sink can't re-store the row that's about to be dropped —
+    // including when we arrived via a series root, whose own verdict is
+    // "alias" but whose page is the cancelled occurrence.
+    const cancelled = isEventCancelled(html);
+    const kept = cancelled ? events.filter((occ) => occ.fbid !== canonicalId) : events;
+    const keptPast = cancelled ? pastIds.filter((id) => id !== canonicalId) : pastIds;
+    if (cancelled && canonicalId === ref.fbid) {
+      return {
+        fbid: ref.fbid,
+        status: "cancelled",
+        cancelledId: canonicalId,
+        events: kept,
+        pastIds: keptPast,
+        message: "Facebook has marked this event cancelled",
+      };
+    }
     return {
       fbid: ref.fbid,
       status: canonicalId === ref.fbid ? "ok" : "alias",
       canonicalId: canonicalId === ref.fbid ? undefined : canonicalId,
-      events,
-      pastIds,
+      cancelledId: cancelled ? canonicalId : undefined,
+      events: kept,
+      pastIds: keptPast,
     };
   } catch (err) {
     // As in scrapeSource: a dead browser says nothing about this event, so let

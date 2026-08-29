@@ -220,6 +220,8 @@ export interface FbCrawlListener {
   onEvent?(ev: AppEvent): void;
   /** A fetched event turned out to be already over (id only). */
   onPast?(fbid: string): void;
+  /** A fetched event turned out to be cancelled on Facebook (id only). */
+  onCancelled?(fbid: string): void;
   /** Per-channel completion summary (events found, errors, throttle signal). */
   onSourceComplete?(result: SourceResult): void;
   /**
@@ -261,6 +263,8 @@ export interface CrawlSummary {
   channels: FbChannel[];
   events: number;
   pastIds: number;
+  /** How many fetched events Facebook had marked cancelled (never stored). */
+  cancelled: number;
   /** True if any channel came back throttled (listed events, none parseable). */
   throttled: boolean;
   /** How many stored events the freshness pass re-visited. */
@@ -410,6 +414,7 @@ export class FbClient {
 
     let eventsCount = 0;
     let pastCount = 0;
+    let cancelledCount = 0;
     let throttledCount = 0;
     let refreshedCount = 0;
     let browserRestarts = 0;
@@ -466,6 +471,10 @@ export class FbClient {
                 (ev) => {
                   eventsCount++;
                   listener?.onEvent?.(ev);
+                },
+                (id) => {
+                  cancelledCount++;
+                  listener?.onCancelled?.(id);
                 },
               ),
             );
@@ -558,6 +567,7 @@ export class FbClient {
       channels,
       events: eventsCount,
       pastIds: pastCount,
+      cancelled: cancelledCount,
       throttled: throttledCount > 0,
       refreshed: refreshedCount,
       browserRestarts,

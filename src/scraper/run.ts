@@ -23,6 +23,7 @@ import {
   markEventChecked,
   markEventMissed,
   deleteEventIfMissing,
+  deleteEvent,
   foldAliasEvent,
   markSourceScraped,
   startScrapeRun,
@@ -181,7 +182,11 @@ const MISS_THRESHOLD = 2;
  */
 function reconcileRefresh(results: RefreshResult[], nowTs: number): void {
   if (results.length === 0) return;
-  const conclusive = results.filter((r) => r.status === "ok" || r.status === "alias");
+  // "cancelled" counts as conclusive: it comes from a page that parsed fully,
+  // which is exactly what a throttled reply never does.
+  const conclusive = results.filter(
+    (r) => r.status === "ok" || r.status === "alias" || r.status === "cancelled",
+  );
   if (conclusive.length === 0 && results.length >= 3) {
     console.warn(
       `⚠ Freshness re-check: all ${results.length} event(s) came back empty — ` +
@@ -191,9 +196,20 @@ function reconcileRefresh(results: RefreshResult[], nowTs: number): void {
   }
 
   let removed = 0;
+  let cancelled = 0;
   let folded = 0;
   let suspect = 0;
   for (const res of results) {
+    // A cancelled occurrence reached through a series root: the root's own
+    // verdict is "alias", but the page we were served is the cancelled date,
+    // and no other verdict in this batch need mention it.
+    if (res.cancelledId && res.status !== "cancelled") {
+      if (deleteEvent(res.cancelledId)) {
+        cancelled++;
+        console.log(`  ↳ ${res.cancelledId} was cancelled on Facebook — removed.`);
+      }
+      recordPastEvents([res.cancelledId], nowTs);
+    }
     switch (res.status) {
       case "ok":
         // The upsert already stamped checked_at for any row it wrote; this
@@ -225,6 +241,18 @@ function reconcileRefresh(results: RefreshResult[], nowTs: number): void {
         }
         break;
       }
+      case "cancelled":
+        // Facebook states this positively on an otherwise intact page, so it
+        // needs no corroboration — unlike "gone", which is indistinguishable
+        // from being stonewalled. Remember the id in the past ledger too, or
+        // the next crawl would see an unknown event still listed by its source
+        // and put it straight back.
+        if (deleteEvent(res.fbid)) {
+          cancelled++;
+          console.log(`  ↳ ${res.fbid} was cancelled on Facebook — removed.`);
+        }
+        recordPastEvents([res.fbid], nowTs);
+        break;
       case "error":
         // Tells us nothing about the event; leave checked_at alone so it stays
         // due and gets retried on the next crawl.
@@ -233,7 +261,7 @@ function reconcileRefresh(results: RefreshResult[], nowTs: number): void {
   }
   console.log(
     `✓ Freshness re-check: ${results.length} checked, ${folded} alias(es) folded, ` +
-      `${removed} removed, ${suspect} suspect.`,
+      `${removed} removed, ${cancelled} cancelled, ${suspect} suspect.`,
   );
 }
 
@@ -301,6 +329,15 @@ async function scrapeAndStore(
           publishNewEvent(ev);
         },
         onPast: (id) => pastSink.push(id),
+        // Cancelled events are removed, not stored. The id also goes into the
+        // past ledger — it's the crawl's "already dealt with, don't fetch
+        // again" set, so without it every crawl would re-open the cancelled
+        // page for as long as the source keeps listing it. (The trade: an event
+        // Facebook later un-cancels won't come back on its own.)
+        onCancelled: (id) => {
+          if (deleteEvent(id)) console.log(`  ↳ ${id} is cancelled — removed.`);
+          pastSink.push(id);
+        },
         // A re-check's occurrences go through the same sinks as a fresh crawl's,
         // so corrected dates and newly-discovered dates of a recurring series
         // are persisted identically. Only occurrences that are still upcoming

@@ -766,6 +766,22 @@ export function deleteEventIfMissing(fbid: string, threshold = 2): boolean {
     .prepare(`SELECT refresh_misses AS n FROM events WHERE fbid = :fbid`)
     .get({ fbid }) as { n: number } | undefined;
   if (!row || row.n < threshold) return false;
+  return deleteEvent(fbid);
+}
+
+/**
+ * Drop `fbid` and its tag/organizer rows outright. Returns whether a row was
+ * removed.
+ *
+ * Unlike {@link deleteEventIfMissing} this needs no corroboration, so it's for
+ * verdicts Facebook states positively — a cancelled event, whose page loads
+ * perfectly and says so. "Not found" is never that: it's indistinguishable from
+ * throttling, which is why it goes through the miss counter instead.
+ */
+export function deleteEvent(fbid: string): boolean {
+  const d = getDb();
+  const exists = d.prepare(`SELECT 1 FROM events WHERE fbid = :fbid`).get({ fbid });
+  if (!exists) return false;
   d.exec("BEGIN");
   try {
     d.prepare(`DELETE FROM event_tags WHERE fbid = :fbid`).run({ fbid });
