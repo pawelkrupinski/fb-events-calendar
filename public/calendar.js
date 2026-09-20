@@ -548,6 +548,26 @@ document.addEventListener("DOMContentLoaded", () => {
     },
   });
 
+  // Toast UI's detail popup closes on outside click via an overlay div, but
+  // that overlay is only sized to the viewport at the moment the popup
+  // opens (styles.css pins it to the viewport regardless of scroll to fix
+  // that). It also never renders a close (×) button while isReadOnly is
+  // set, as it is here — so inject our own once the popup appears, wired
+  // to the same overlay click Toast UI already uses to close itself.
+  const closeDetailPopup = () =>
+    document.querySelector(".toastui-calendar-popup-overlay")?.click();
+  new MutationObserver(() => {
+    const popup = document.querySelector(".toastui-calendar-popup-container");
+    if (!popup || popup.querySelector(".event-popup-close")) return;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "event-popup-close";
+    closeBtn.setAttribute("aria-label", "Zamknij");
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", closeDetailPopup);
+    popup.appendChild(closeBtn);
+  }).observe(document.body, { childList: true, subtree: true });
+
   // Dark mode — toggle the page class and the calendar's own theme together.
   function applyTheme() {
     document.documentElement.classList.toggle("dark", darkMode);

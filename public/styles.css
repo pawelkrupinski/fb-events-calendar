@@ -188,6 +188,43 @@ main {
   filter: brightness(1.08);
 }
 
+/* Toast UI sizes this overlay to the viewport at popup-open time and never
+   updates it, so on a scrolled page it stops covering the lower part of the
+   document and outside clicks there fail to close the popup. Pin it to the
+   viewport instead. */
+.toastui-calendar-popup-overlay {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+/* Close (×) button injected into the detail popup — Toast UI omits one
+   while isReadOnly is set. */
+.event-popup-close {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  width: 1.75rem;
+  height: 1.75rem;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1.3rem;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.event-popup-close:hover {
+  background: rgba(0, 0, 0, 0.08);
+  color: var(--ink);
+}
+
+html.dark .event-popup-close:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
 /* ── Group filter ───────────────────────────────────────────────────────── */
 .filters {
   background: var(--card);
