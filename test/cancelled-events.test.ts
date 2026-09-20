@@ -9,13 +9,18 @@
  * flag (Facebook's own JSON key, so it survives whatever language the account's
  * UI is in) plus a rendered notice.
  *
- * Parser-only by design: importing facebook.js loads config.js, which resolves
- * the DB path once at import time — so a DB-backed case must NOT live here (it
- * would run against the real database, not a temp one). Those live in
- * freshness.test.ts, which sets DB_PATH before anything reads it.
+ * The cancellation checks below import from packages/fb-parser, which is pure
+ * parsing with no config.js dependency — so they never pay config.js's
+ * import-time side effect (it resolves the DB path once at import time). The
+ * refreshEvent checks still need packages/fb-client, which is also config.js-
+ * free (it takes a mocked Playwright context, not a real cookie/DB-backed
+ * session), so this file as a whole never touches the real database. A
+ * DB-backed case must still NOT live here; those live in freshness.test.ts,
+ * which sets DB_PATH before anything reads it.
  */
 import { describe, it, expect } from "vitest";
-import { isEventCancelled, parseEventPage, refreshEvent } from "../src/scraper/facebook.js";
+import { isEventCancelled, parseEventPage } from "../packages/fb-parser/index.js";
+import { refreshEvent } from "../packages/fb-client/index.js";
 import { fixture } from "./helpers.js";
 
 describe("isEventCancelled", () => {

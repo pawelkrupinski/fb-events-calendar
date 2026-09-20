@@ -7,7 +7,7 @@ import {
   canonicalEventId,
   eventsUrl,
   type EventStub,
-} from "../src/scraper/facebook.js";
+} from "../packages/fb-parser/index.js";
 
 const stub: EventStub = {
   id: "123",

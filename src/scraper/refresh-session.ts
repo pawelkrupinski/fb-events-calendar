@@ -25,7 +25,7 @@ import {
   persistSession,
   readSessionCookies,
 } from "./fb-session.js";
-import { isLoggedIn } from "./facebook.js";
+import { isLoggedIn } from "../../packages/fb-client/index.js";
 import type { BrowserContext } from "playwright";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

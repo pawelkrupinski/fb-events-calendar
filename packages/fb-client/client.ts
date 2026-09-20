@@ -1,32 +1,28 @@
 import cron, { type ScheduledTask } from "node-cron";
 import type { BrowserContext } from "playwright";
-import { fbCookies } from "../config.js";
-import type { AppEvent, SourceType } from "../models.js";
+import type { AppEvent, SourceType } from "../../src/models.js";
 import {
-  openSession,
-  scrapeSource,
-  refreshEvent,
-  sourcePause,
-  isLoggedIn,
   isBrowserGone,
+  isLoggedIn,
+  openSession,
+  sourcePause,
   type BrowserSession,
-  type RefreshResult,
-  type SourceResult,
-  type StoredEventRef,
-} from "./facebook.js";
-import { ensureFreshSession } from "./fb-session.js";
+  type FbCookies,
+} from "./browser.js";
+import { scrapeSource, type SourceResult } from "./scrape.js";
+import { refreshEvent, type RefreshResult, type StoredEventRef } from "./refresh.js";
 
 /**
  * Reusable Facebook events client.
  *
- * Given a set of groups and organizers, a {@link FbCrawlListener}, and a crawl
- * frequency, this watches those channels and notifies the listener of new
- * events as they're discovered. It owns the Facebook-specific machinery —
- * refreshing + opening the logged-in browser session, crawling each channel
- * with bounded concurrency, human-paced pauses, throttle back-off, and a
- * logged-out check — but knows nothing about how events are stored or what
- * "already known" means: callers inject that via {@link FbCrawlInput.knownIds}
- * and react to events via the listener.
+ * Given a set of channels (Facebook groups / organizer pages) and a
+ * {@link FbCrawlListener}, this fetches their events: opening a browser
+ * session, crawling each channel with bounded concurrency, human-paced pauses
+ * and throttle back-off, and a logged-out check — then notifies the listener
+ * as events are discovered. It knows nothing about how events are stored, what
+ * "already known" means, or where session cookies come from: callers inject
+ * all of that via {@link FbClientOptions}/{@link FbCrawlInput}, so this stays
+ * usable outside any one app.
  *
  * Typical use:
  * ```ts
@@ -35,26 +31,32 @@ import { ensureFreshSession } from "./fb-session.js";
  *   organizers: [{ url, type: "organizer" }],
  *   listener: { onEvent: (ev) => console.log("new:", ev.title) },
  *   frequency: "0 *\/6 * * *",
+ *   cookies: () => myCookies(), // optional — omit for anonymous/public scraping
  * });
  * client.start();                 // crawl on the schedule, notifying the listener
  * await client.crawlOnce();       // …or crawl once, ad hoc
  * ```
- *
- * The events project drives it via {@link FbClient.crawlOnce} with per-call
- * overrides (DB-backed channels, known-id set, and a persisting listener) — see
- * `run.ts`.
  */
 
 /**
  * Thrown when a crawl can't proceed because the Facebook session is logged out
- * (an expired FB_XS is the usual cause). A distinct type so schedulers can tell
- * this apart from ordinary scrape errors and alert + retry on it.
+ * (an expired `xs` cookie is the usual cause). A distinct type so schedulers
+ * can tell this apart from ordinary scrape errors and alert + retry on it.
  */
 export class FbSessionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "FbSessionError";
   }
+}
+
+type MaybeAsync<T> = T | Promise<T>;
+
+/** A cookie set, or a function producing one fresh (e.g. after rotation). */
+export type CookiesSource = FbCookies | undefined | (() => MaybeAsync<FbCookies | undefined>);
+
+async function resolveCookies(src: CookiesSource): Promise<FbCookies | undefined> {
+  return typeof src === "function" ? await src() : src;
 }
 
 /**
@@ -90,6 +92,8 @@ class SessionKeeper {
   constructor(
     private readonly recycleAfter: number,
     private readonly maxRestarts: number,
+    /** Resolved fresh on every browser open/replace, in case cookies rotate mid-crawl. */
+    private readonly getCookies: () => Promise<FbCookies | undefined>,
   ) {}
 
   /** How many times a dead browser had to be replaced. */
@@ -98,7 +102,7 @@ class SessionKeeper {
   }
 
   async open(): Promise<void> {
-    this.session = await openSession();
+    this.session = await openSession(await this.getCookies());
   }
 
   /** The live context. Only valid between {@link open} and {@link close}. */
@@ -176,7 +180,7 @@ class SessionKeeper {
       const old = this.session;
       this.session = null;
       await old?.close().catch(() => {});
-      this.session = await openSession();
+      this.session = await openSession(await this.getCookies());
       this.gen++;
       this.used = 0;
     })();
@@ -241,8 +245,7 @@ export interface FbCrawlInput {
   knownIds?: KnownIdsSource;
   /**
    * Subset of {@link knownIds} to re-fetch anyway (overriding the skip): events
-   * we recorded as over but that may have been rescheduled. See
-   * `rescheduleCandidateIds`.
+   * we recorded as over but that may have been rescheduled.
    */
   refetchIds?: KnownIdsSource;
   /**
@@ -289,6 +292,21 @@ export interface FbClientOptions {
   /** Cron expression used by {@link FbClient.start} to schedule crawls. */
   frequency?: string;
   /**
+   * Session cookies to inject into the crawl's browser context, or a function
+   * returning them fresh (called on every browser open/replace, so a rotated
+   * cookie set is picked up without reconstructing the client). Omit for an
+   * anonymous, public-only session. Also gates the logged-in check: when this
+   * resolves to a cookie set, the crawl fails fast with {@link FbSessionError}
+   * if the session turns out to be logged out.
+   */
+  cookies?: CookiesSource;
+  /**
+   * Optional hook run once at the top of every crawl, before the browser opens
+   * — e.g. to refresh/rotate session cookies from some external store. Errors
+   * are the caller's responsibility; this client awaits it but doesn't catch.
+   */
+  prepareSession?: () => Promise<unknown> | unknown;
+  /**
    * How many channels to crawl at once (default 1). Each runs on its own page
    * within the one shared logged-in context. Kept low to bound Facebook request
    * rate and ban risk — raising it makes a crawl faster but more conspicuous.
@@ -325,6 +343,8 @@ export class FbClient {
   private readonly listener?: FbCrawlListener;
   private readonly knownIds?: KnownIdsSource;
   private readonly frequency?: string;
+  private readonly cookies?: CookiesSource;
+  private readonly prepareSession?: () => Promise<unknown> | unknown;
   private readonly concurrency: number;
   private readonly throttleLimit: number;
   private readonly recycleAfter: number;
@@ -338,6 +358,8 @@ export class FbClient {
     this.listener = opts.listener;
     this.knownIds = opts.knownIds;
     this.frequency = opts.frequency;
+    this.cookies = opts.cookies;
+    this.prepareSession = opts.prepareSession;
     this.concurrency = opts.concurrency ?? 1;
     this.throttleLimit = opts.throttleLimit ?? 2;
     this.recycleAfter = opts.recycleAfter ?? 8;
@@ -380,9 +402,10 @@ export class FbClient {
    * {@link SessionKeeper}. A channel skipped after two deaths is left unstamped
    * so the next crawl picks it up first.
    *
-   * @throws {FbSessionError} if FB cookies are configured but the session is
-   * logged out (an expired FB_XS is the usual culprit) — otherwise every channel
-   * quietly comes back empty and looks like the groups have no events.
+   * @throws {FbSessionError} if cookies are configured but the session is
+   * logged out (an expired session cookie is the usual culprit) — otherwise
+   * every channel quietly comes back empty and looks like the groups have no
+   * events.
    */
   async crawlOnce(input: FbCrawlInput = {}): Promise<CrawlSummary> {
     if (this._running) {
@@ -421,22 +444,22 @@ export class FbClient {
     let aborted = false;
     let next = 0; // index of the next channel to claim (shared across workers)
 
-    // Pull a freshly-rotated session out of the dedicated browser profile (if
-    // logged in) and into .env + this process before opening the crawl session,
-    // so an expired/rotated xs is recovered automatically. Best-effort and
-    // throttled — see ensureFreshSession; if it can't help, the logged-out check
-    // below still catches a dead session.
-    await ensureFreshSession();
+    // Best-effort external hook (e.g. rotate/refresh session cookies) run once
+    // before opening the crawl session, so an expired/rotated cookie is
+    // recovered automatically. The logged-out check below still catches a dead
+    // session regardless of whether this helped.
+    if (this.prepareSession) await this.prepareSession();
 
-    const keeper = new SessionKeeper(this.recycleAfter, this.maxBrowserRestarts);
+    const getCookies = () => resolveCookies(this.cookies);
+    const keeper = new SessionKeeper(this.recycleAfter, this.maxBrowserRestarts, getCookies);
     await keeper.open();
     try {
       // Fail fast if auth cookies are configured but the session is logged out.
-      if (fbCookies() && !(await isLoggedIn(keeper.context))) {
+      const cookies = await getCookies();
+      if (cookies && !(await isLoggedIn(keeper.context))) {
         throw new FbSessionError(
-          "Facebook session is not logged in — FB_XS has likely expired. Refresh " +
-            "FB_C_USER/FB_XS (and optionally FB_DATR/FB_SB/FB_FR) in .env from a " +
-            "browser where you're logged in, then re-run.",
+          "Facebook session is not logged in — the session cookie has likely " +
+            "expired. Refresh the configured cookies, then re-run.",
         );
       }
 
@@ -611,7 +634,3 @@ export class FbClient {
     this.task = null;
   }
 }
-
-// Re-exported so callers can wire a single import for both the engine and the
-// per-source result shape it hands the listener.
-export type { RefreshResult, SourceResult, StoredEventRef } from "./facebook.js";

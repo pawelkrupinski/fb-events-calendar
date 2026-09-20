@@ -4,7 +4,7 @@ import {
   parseOrganizers,
   expandEventDates,
   type EventStub,
-} from "../src/scraper/facebook.js";
+} from "../packages/fb-parser/index.js";
 import { fixture } from "./helpers.js";
 
 // Drives the parser end-to-end from on-disk HTML fixtures (the events analog of

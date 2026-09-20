@@ -12,7 +12,8 @@ import {
 } from "../db.js";
 import type { Source, SourceType } from "../models.js";
 import { deriveLabel } from "./events-api.js";
-import { resolveSourceName } from "../scraper/facebook.js";
+import { resolveSourceName } from "../../packages/fb-client/index.js";
+import { fbCookies } from "../config.js";
 
 /** A source as the admin UI sees it: the stored row plus derived display bits. */
 export interface AdminSource {
@@ -143,7 +144,7 @@ export async function saveSourceResolvingName(
   const created = !getSource(normUrl);
   const hasLabel = data.label != null && data.label.trim() !== "";
   if (created && !hasLabel) {
-    const name = await resolveSourceName(normUrl).catch(() => null);
+    const name = await resolveSourceName(normUrl, fbCookies()).catch(() => null);
     if (name) data.label = name;
   }
   return { source: saveSource(data, nowTs), created };
@@ -160,7 +161,7 @@ export async function previewSourceName(input: unknown): Promise<{ name: string 
   const parsed = resolveNameSchema.safeParse(input);
   if (!parsed.success) throw new BadRequest("A URL is required.");
   const url = normalizeUrl(parsed.data.url); // throws BadRequest for non-fb URLs
-  const name = await resolveSourceName(url).catch(() => null);
+  const name = await resolveSourceName(url, fbCookies()).catch(() => null);
   return { name };
 }
 
