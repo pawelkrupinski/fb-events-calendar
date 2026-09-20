@@ -8,9 +8,9 @@ import {
   sourcePause,
   type BrowserSession,
   type FbCookies,
-} from "./browser.js";
-import { scrapeSource, type SourceResult } from "./scrape.js";
-import { refreshEvent, type RefreshResult, type StoredEventRef } from "./refresh.js";
+} from "../fb-fetch/browser.js";
+import { scrapeSource, type SourceResult } from "../fb-fetch/scrape.js";
+import { refreshEvent, type RefreshResult, type StoredEventRef } from "../fb-fetch/refresh.js";
 
 /**
  * Reusable Facebook events client.

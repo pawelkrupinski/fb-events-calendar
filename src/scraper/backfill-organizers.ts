@@ -8,7 +8,7 @@ import {
   persistEventOrganizers,
   applyAllOrganizerTags,
 } from "../db.js";
-import { openSession, isLoggedIn } from "../../packages/fb-client/index.js";
+import { openSession, isLoggedIn } from "../../packages/fb-fetch/index.js";
 import { parseOrganizers } from "../../packages/fb-parser/index.js";
 import { acquireLock } from "./run.js";
 

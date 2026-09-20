@@ -8,9 +8,10 @@
  * recovery: classify a dead browser, replace it, retry the work that died with
  * it, and retire a browser before it gets old enough to die on its own.
  *
- * fb-client's own browser/scrape/refresh modules are mocked wholesale — apart
- * from isBrowserGone, which is the real thing under test — so no browser is
- * launched and no request reaches Facebook. FbClient no longer reaches into
+ * fb-fetch's browser/scrape/refresh modules (which fb-client's FbClient is
+ * built on) are mocked wholesale — apart from isBrowserGone, which is the
+ * real thing under test — so no browser is launched and no request reaches
+ * Facebook. FbClient no longer reaches into
  * any app-specific session-refresh hook on its own (that's the caller-supplied
  * `prepareSession` option, left unset here), so there's nothing app-specific
  * to mock.
@@ -37,8 +38,8 @@ let launches = 0;
 /** How many times each channel URL was scraped. */
 let calls: Map<string, number>;
 
-vi.mock("../packages/fb-client/browser.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../packages/fb-client/browser.js")>();
+vi.mock("../packages/fb-fetch/browser.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../packages/fb-fetch/browser.js")>();
   return {
     // The classifier is the real one: if it stopped recognising Playwright's
     // wording, every recovery path below would silently stop engaging.
@@ -57,7 +58,7 @@ vi.mock("../packages/fb-client/browser.js", async (importOriginal) => {
   };
 });
 
-vi.mock("../packages/fb-client/refresh.js", () => ({
+vi.mock("../packages/fb-fetch/refresh.js", () => ({
   refreshEvent: async (_ctx: unknown, ref: { fbid: string }) => ({
     fbid: ref.fbid,
     status: "ok",
@@ -66,7 +67,7 @@ vi.mock("../packages/fb-client/refresh.js", () => ({
   }),
 }));
 
-vi.mock("../packages/fb-client/scrape.js", () => ({
+vi.mock("../packages/fb-fetch/scrape.js", () => ({
   // Unused by these tests but re-exported by index.js — must exist so that
   // re-export resolves against this mock.
   resolveSourceName: async () => null,
@@ -104,7 +105,7 @@ beforeEach(() => {
 
 describe("surviving a dead browser", () => {
   it("recognises Playwright's dead-browser messages, and only those", async () => {
-    const { isBrowserGone } = await import("../packages/fb-client/browser.js");
+    const { isBrowserGone } = await import("../packages/fb-fetch/browser.js");
     expect(isBrowserGone(new Error(DEAD))).toBe(true);
     expect(isBrowserGone(new Error("page.waitForTimeout: Target closed"))).toBe(true);
     expect(isBrowserGone(new Error("Target crashed"))).toBe(true);
@@ -223,7 +224,7 @@ describe("surviving a dead browser", () => {
     // keeps dying. The crawl's own results must survive that.
     let inRefresh = false;
     scrapeBehaviour = () => {};
-    const refreshModule = await import("../packages/fb-client/refresh.js");
+    const refreshModule = await import("../packages/fb-fetch/refresh.js");
     const refresh = vi
       .spyOn(refreshModule, "refreshEvent")
       .mockImplementation(async () => {

@@ -12,7 +12,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { chromium, type BrowserContext } from "playwright";
 import { ROOT, applyFbCookies } from "../config.js";
-import { isLoggedIn } from "../../packages/fb-client/index.js";
+import { isLoggedIn } from "../../packages/fb-fetch/index.js";
 
 export const PROFILE_DIR = resolve(ROOT, "data/fb-profile");
 const ENV_PATH = resolve(ROOT, ".env");

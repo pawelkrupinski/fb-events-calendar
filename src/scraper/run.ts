@@ -32,11 +32,8 @@ import {
   type ScrapeRunKind,
 } from "../db.js";
 import type { AppEvent, Source } from "../models.js";
-import {
-  FbClient,
-  FbSessionError,
-  type RefreshResult,
-} from "../../packages/fb-client/index.js";
+import { FbClient, FbSessionError } from "../../packages/fb-client/index.js";
+import { type RefreshResult } from "../../packages/fb-fetch/index.js";
 import { publishNewEvent, flushPublishers } from "../telegram.js";
 import { ensureFreshSession } from "./fb-session.js";
 

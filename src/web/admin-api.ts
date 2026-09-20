@@ -12,7 +12,7 @@ import {
 } from "../db.js";
 import type { Source, SourceType } from "../models.js";
 import { deriveLabel } from "./events-api.js";
-import { resolveSourceName } from "../../packages/fb-client/index.js";
+import { resolveSourceName } from "../../packages/fb-fetch/index.js";
 import { fbCookies } from "../config.js";
 
 /** A source as the admin UI sees it: the stored row plus derived display bits. */

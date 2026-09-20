@@ -12,7 +12,7 @@
  * The cancellation checks below import from packages/fb-parser, which is pure
  * parsing with no config.js dependency — so they never pay config.js's
  * import-time side effect (it resolves the DB path once at import time). The
- * refreshEvent checks still need packages/fb-client, which is also config.js-
+ * refreshEvent checks still need packages/fb-fetch, which is also config.js-
  * free (it takes a mocked Playwright context, not a real cookie/DB-backed
  * session), so this file as a whole never touches the real database. A
  * DB-backed case must still NOT live here; those live in freshness.test.ts,
@@ -20,7 +20,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { isEventCancelled, parseEventPage } from "../packages/fb-parser/index.js";
-import { refreshEvent } from "../packages/fb-client/index.js";
+import { refreshEvent } from "../packages/fb-fetch/index.js";
 import { fixture } from "./helpers.js";
 
 describe("isEventCancelled", () => {
