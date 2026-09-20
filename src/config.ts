@@ -1,12 +1,24 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import dotenv from "dotenv";
 import { z } from "zod";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-/** Repo root — config.ts lives in src/, so root is one level up. */
-export const ROOT = resolve(__dirname, "..");
+/**
+ * Repo root. Walked up from this file rather than hardcoded as a fixed
+ * number of ".." segments, because that depth differs between running the
+ * TS source directly (src/config.ts, one level under root) and the tsc
+ * build output (dist/src/config.js, two levels under root — tsc's rootDir
+ * spans both src/ and packages/, so it nests src/ under dist/).
+ */
+function findRoot(dir: string): string {
+  if (existsSync(resolve(dir, "package.json"))) return dir;
+  const parent = resolve(dir, "..");
+  if (parent === dir) throw new Error("Could not locate repo root (no package.json found)");
+  return findRoot(parent);
+}
+export const ROOT = findRoot(__dirname);
 
 // `.env.local` first, then `.env`. dotenv never overwrites a variable that's
 // already set, so loading the local file first is what gives it precedence —
