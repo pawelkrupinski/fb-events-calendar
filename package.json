@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "tsx watch src/web/server.ts",
-    "start": "node dist/web/server.js",
+    "start": "node dist/src/web/server.js",
     "build": "tsc -p tsconfig.json",
     "migrate": "tsx src/scraper/migrate.ts",
     "scrape": "tsx src/scraper/run.ts",

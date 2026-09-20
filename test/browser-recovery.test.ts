@@ -8,8 +8,12 @@
  * recovery: classify a dead browser, replace it, retry the work that died with
  * it, and retire a browser before it gets old enough to die on its own.
  *
- * facebook.js is mocked wholesale — apart from isBrowserGone, which is the real
- * thing under test — so no browser is launched and no request reaches Facebook.
+ * fb-client's own browser/scrape/refresh modules are mocked wholesale — apart
+ * from isBrowserGone, which is the real thing under test — so no browser is
+ * launched and no request reaches Facebook. FbClient no longer reaches into
+ * any app-specific session-refresh hook on its own (that's the caller-supplied
+ * `prepareSession` option, left unset here), so there's nothing app-specific
+ * to mock.
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import type { SourceType } from "../src/models.js";
@@ -33,12 +37,8 @@ let launches = 0;
 /** How many times each channel URL was scraped. */
 let calls: Map<string, number>;
 
-vi.mock("../src/scraper/fb-session.js", () => ({
-  ensureFreshSession: async () => {},
-}));
-
-vi.mock("../src/scraper/facebook.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/scraper/facebook.js")>();
+vi.mock("../packages/fb-client/browser.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../packages/fb-client/browser.js")>();
   return {
     // The classifier is the real one: if it stopped recognising Playwright's
     // wording, every recovery path below would silently stop engaging.
@@ -54,33 +54,42 @@ vi.mock("../src/scraper/facebook.js", async (importOriginal) => {
     },
     isLoggedIn: async () => true,
     sourcePause: async () => {},
-    refreshEvent: async (_ctx: unknown, ref: { fbid: string }) => ({
-      fbid: ref.fbid,
-      status: "ok",
-      events: [],
-      pastIds: [],
-    }),
-    scrapeSource: async (
-      _ctx: unknown,
-      source: string,
-      sourceType: SourceType,
-    ) => {
-      const n = (calls.get(source) ?? 0) + 1;
-      calls.set(source, n);
-      scrapeBehaviour(source, n); // may throw to simulate a dead browser
-      return {
-        source,
-        sourceType,
-        events: [],
-        pastIds: [],
-        errors: [],
-        throttled: false,
-      };
-    },
   };
 });
 
-const { FbClient } = await import("../src/scraper/fb-client.js");
+vi.mock("../packages/fb-client/refresh.js", () => ({
+  refreshEvent: async (_ctx: unknown, ref: { fbid: string }) => ({
+    fbid: ref.fbid,
+    status: "ok",
+    events: [],
+    pastIds: [],
+  }),
+}));
+
+vi.mock("../packages/fb-client/scrape.js", () => ({
+  // Unused by these tests but re-exported by index.js — must exist so that
+  // re-export resolves against this mock.
+  resolveSourceName: async () => null,
+  scrapeSource: async (
+    _ctx: unknown,
+    source: string,
+    sourceType: SourceType,
+  ) => {
+    const n = (calls.get(source) ?? 0) + 1;
+    calls.set(source, n);
+    scrapeBehaviour(source, n); // may throw to simulate a dead browser
+    return {
+      source,
+      sourceType,
+      events: [],
+      pastIds: [],
+      errors: [],
+      throttled: false,
+    };
+  },
+}));
+
+const { FbClient } = await import("../packages/fb-client/index.js");
 
 const channels = (...urls: string[]) =>
   urls.map((url) => ({ url, type: "group" as SourceType }));
@@ -95,7 +104,7 @@ beforeEach(() => {
 
 describe("surviving a dead browser", () => {
   it("recognises Playwright's dead-browser messages, and only those", async () => {
-    const { isBrowserGone } = await import("../src/scraper/facebook.js");
+    const { isBrowserGone } = await import("../packages/fb-client/browser.js");
     expect(isBrowserGone(new Error(DEAD))).toBe(true);
     expect(isBrowserGone(new Error("page.waitForTimeout: Target closed"))).toBe(true);
     expect(isBrowserGone(new Error("Target crashed"))).toBe(true);
@@ -214,9 +223,9 @@ describe("surviving a dead browser", () => {
     // keeps dying. The crawl's own results must survive that.
     let inRefresh = false;
     scrapeBehaviour = () => {};
-    const facebook = await import("../src/scraper/facebook.js");
+    const refreshModule = await import("../packages/fb-client/refresh.js");
     const refresh = vi
-      .spyOn(facebook, "refreshEvent")
+      .spyOn(refreshModule, "refreshEvent")
       .mockImplementation(async () => {
         inRefresh = true;
         throw new Error(DEAD);

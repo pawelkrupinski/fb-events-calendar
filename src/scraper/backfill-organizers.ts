@@ -8,11 +8,8 @@ import {
   persistEventOrganizers,
   applyAllOrganizerTags,
 } from "../db.js";
-import {
-  openSession,
-  isLoggedIn,
-  parseOrganizers,
-} from "./facebook.js";
+import { openSession, isLoggedIn } from "../../packages/fb-client/index.js";
+import { parseOrganizers } from "../../packages/fb-parser/index.js";
 import { acquireLock } from "./run.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -41,7 +38,7 @@ async function backfillOrganizers(limit: number | null): Promise<void> {
   }
   console.log(`Backfilling organizers for ${todo.length} event(s)…`);
 
-  const session = await openSession();
+  const session = await openSession(fbCookies());
   if (fbCookies() && !(await isLoggedIn(session.context))) {
     await session.close();
     throw new Error(
