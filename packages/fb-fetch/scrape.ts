@@ -12,6 +12,7 @@ import type { AppEvent, SourceType } from "../../src/models.js";
 import {
   closeQuietly,
   isBrowserGone,
+  isLoggedOutHtml,
   jitter,
   logStep,
   openSession,
@@ -107,6 +108,12 @@ export interface SourceResult {
    * throttling the per-event detail fetches. The caller uses this to back off.
    */
   throttled: boolean;
+  /**
+   * True when the source's page was rendered for a logged-out visitor. Only
+   * meaningful when the caller injected auth cookies — then it means the
+   * session died, and a private group's empty result is not "no events".
+   */
+  loggedOut?: boolean;
 }
 
 /**
@@ -329,6 +336,18 @@ export async function scrapeSource(
       errors.push(`events-tab: ${(err as Error).message}`);
     }
     const tabCount = stubMap.size;
+
+    // A logged-out render means the session died (or was never valid): a
+    // private group shows only its About page, so scrolling the feed would
+    // just burn two minutes on nothing. Report it and let the caller decide.
+    if (isLoggedOutHtml(await page.content().catch(() => ""))) {
+      logStep(tag, "page rendered logged out");
+      errors.push("page rendered logged out (Facebook session not active)");
+      return {
+        source, sourceType, events, pastIds, cancelledIds, errors,
+        throttled: false, loggedOut: true,
+      };
+    }
 
     try {
       merge(await collectEventIds(page, feedUrl(source), 30, `${tag} feed`));

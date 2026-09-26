@@ -512,6 +512,15 @@ export class FbClient {
             if (!aborted && next < channels.length) await sourcePause();
             continue;
           }
+          // The session can die mid-crawl (FB rotates/revokes xs). Carrying on
+          // would record every private group as empty, so fail the crawl like
+          // the up-front check does — schedulers retry, then alert.
+          if (res.loggedOut && cookies) {
+            throw new FbSessionError(
+              `Facebook session logged out mid-crawl (at ${ch.url}) — the ` +
+                "session cookie has likely expired. Run `npm run fb:login`, then re-run.",
+            );
+          }
           console.log(`  • [${ch.type}] ${ch.url} → ${res.events.length} event(s)`);
           for (const e of res.errors) {
             console.warn(`      ! ${e}`);

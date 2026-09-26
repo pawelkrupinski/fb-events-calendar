@@ -197,9 +197,12 @@ async function tick(isRetry = false): Promise<void> {
     if (isRetry) {
       void sendAlertOnce(
         `${ALERT_SCRAPE_FAILED}:session`,
-        "Facebook scrape failed again — session still dead",
-        `${err.message}\n\nThe automatic retry also failed. ` +
-          "Refresh the FB_* cookies in .env from a logged-in browser, then re-run.",
+        "Facebook scraper is logged out — log in again",
+        `${err.message}\n\nThe automatic retry also failed. While logged out, ` +
+          "private groups return no events at all.\n\n" +
+          "Fix: run `npm run fb:login` in the events project and log into " +
+          "Facebook in the window that opens. The next scheduled scrape picks " +
+          "up the new session.",
       );
       return;
     }

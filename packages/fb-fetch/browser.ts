@@ -126,10 +126,28 @@ export async function closeQuietly(page: { close: () => Promise<void> }): Promis
 }
 
 /**
- * Verify the injected cookies actually produce a logged-in session. Facebook
- * serves the email/password login form at the site root when logged out, so we
- * load it once and check for that form. Cheap insurance: an expired `xs` cookie
- * otherwise makes every source quietly return "no events" instead of failing.
+ * The viewer id Facebook embeds in every page's bootstrap JSON —
+ * `"USER_ID":"<id>"` for a logged-in session, `"USER_ID":"0"` when logged out.
+ * Null when the marker is absent (a non-page response, or a markup change).
+ */
+export function viewerId(html: string): string | null {
+  return html.match(/"USER_ID":"(\d+)"/)?.[1] ?? null;
+}
+
+/** True when the page was clearly rendered for a logged-out visitor. */
+export function isLoggedOutHtml(html: string): boolean {
+  return viewerId(html) === "0";
+}
+
+/**
+ * Verify the injected cookies actually produce a logged-in session. Cheap
+ * insurance: an expired `xs` cookie otherwise makes every source quietly
+ * return "no events" instead of failing.
+ *
+ * Checks the embedded viewer id rather than looking for a login form: with a
+ * stale `xs` Facebook serves a root page that has no password field yet is
+ * logged out (viewer id "0", `c_user` cookie dropped) — the old form check read
+ * that as logged in, and private groups silently returned nothing for weeks.
  */
 export async function isLoggedIn(context: BrowserContext): Promise<boolean> {
   const page = await context.newPage();
@@ -140,9 +158,13 @@ export async function isLoggedIn(context: BrowserContext): Promise<boolean> {
     });
     await page.waitForTimeout(1500);
     const html = await page.content();
-    // The logged-out root renders the login form (password field); a logged-in
-    // session renders the feed shell with no such field.
-    return !/name="pass"/i.test(html);
+    const id = viewerId(html);
+    if (id !== null) return id !== "0";
+    // Marker missing (markup changed?): fall back to Facebook keeping the
+    // c_user cookie — it clears it when it rejects the session — and the
+    // absence of a login form.
+    const cookies = await context.cookies("https://www.facebook.com");
+    return cookies.some((c) => c.name === "c_user") && !/name="pass"/i.test(html);
   } finally {
     await closeQuietly(page);
   }
