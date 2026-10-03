@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { existsSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { config, fbCookies } from "../config.js";
+import { config } from "../config.js";
 import {
   migrate,
   upsertEvents,
@@ -35,7 +35,7 @@ import type { AppEvent, Source } from "../models.js";
 import { FbClient, FbSessionError } from "../../packages/fb-client/index.js";
 import { type RefreshResult } from "../../packages/fb-fetch/index.js";
 import { publishNewEvent, flushPublishers } from "../telegram.js";
-import { ensureFreshSession } from "./fb-session.js";
+import { openFbSession } from "./fb-session.js";
 
 // Re-exported for callers that catch a dead-session crawl (e.g. cron's retry).
 export { FbSessionError };
@@ -51,21 +51,17 @@ const SCRAPE_CONCURRENCY = 1;
  * The shared, reusable Facebook client that does the actual crawling — opening
  * the logged-in session, visiting each source, and notifying us of new events.
  * This module wires it to the DB (persistence, dedupe, tags, run stats) and to
- * this app's config (session cookies, auto-refreshing them via the dedicated
- * browser profile — see fb-session.ts); cron.ts drives its {@link
+ * this app's config (the dedicated logged-in browser profile it crawls in —
+ * see fb-session.ts); cron.ts drives its {@link
  * FbClient.start} scheduler. One instance so its in-flight guard is the single
  * source of truth for "is a crawl running".
  */
 export const fbClient = new FbClient({
   frequency: config.CRON_SCHEDULE,
   concurrency: SCRAPE_CONCURRENCY,
-  // Read fresh on every browser open/replace, so a session rotated mid-crawl
-  // (by prepareSession below, or externally) is picked up without restarting
-  // this process.
-  cookies: fbCookies,
-  // Best-effort refresh from the dedicated login profile at the top of every
-  // crawl, so an expired/rotated session cookie is recovered automatically.
-  prepareSession: ensureFreshSession,
+  // Crawl inside the dedicated login profile itself, so the cookies Facebook
+  // rotates are kept — see openFbSession.
+  openSession: openFbSession,
 });
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

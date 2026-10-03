@@ -1,6 +1,5 @@
 import { pathToFileURL } from "node:url";
 import { rmSync } from "node:fs";
-import { fbCookies } from "../config.js";
 import {
   migrate,
   closeDb,
@@ -8,7 +7,8 @@ import {
   persistEventOrganizers,
   applyAllOrganizerTags,
 } from "../db.js";
-import { openSession, isLoggedIn } from "../../packages/fb-fetch/index.js";
+import { isLoggedIn } from "../../packages/fb-fetch/index.js";
+import { openFbSession } from "./fb-session.js";
 import { parseOrganizers } from "../../packages/fb-parser/index.js";
 import { acquireLock } from "./run.js";
 
@@ -38,11 +38,11 @@ async function backfillOrganizers(limit: number | null): Promise<void> {
   }
   console.log(`Backfilling organizers for ${todo.length} event(s)…`);
 
-  const session = await openSession(fbCookies());
-  if (fbCookies() && !(await isLoggedIn(session.context))) {
+  const session = await openFbSession();
+  if (!(await isLoggedIn(session.context))) {
     await session.close();
     throw new Error(
-      "Facebook session is not logged in — refresh FB_C_USER/FB_XS in .env.",
+      "Facebook session is not logged in — run `npm run fb:login`.",
     );
   }
 

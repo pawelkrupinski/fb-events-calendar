@@ -21,6 +21,7 @@
 export {
   sourcePause,
   openSession,
+  openProfileSession,
   isBrowserGone,
   isLoggedIn,
   type BrowserSession,

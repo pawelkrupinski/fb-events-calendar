@@ -12,7 +12,11 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { chromium, type BrowserContext } from "playwright";
 import { ROOT, applyFbCookies } from "../config.js";
-import { isLoggedIn } from "../../packages/fb-fetch/index.js";
+import {
+  openProfileSession,
+  openSession,
+  type BrowserSession,
+} from "../../packages/fb-fetch/index.js";
 
 export const PROFILE_DIR = resolve(ROOT, "data/fb-profile");
 const ENV_PATH = resolve(ROOT, ".env");
@@ -30,8 +34,6 @@ const COOKIE_TO_ENV: Record<string, string> = {
   sb: "FB_SB",
   fr: "FB_FR",
 };
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Open the persistent profile. headless=false shows a window (for login). */
 export function launchProfile(headless: boolean): Promise<BrowserContext> {
@@ -113,64 +115,55 @@ export async function persistSession(
   return cookies;
 }
 
-// ── Automatic pre-scrape refresh ─────────────────────────────────────────────
+// ── Scraping sessions ───────────────────────────────────────────────────────
 
-/** A session refreshed this recently is still fresh — don't relaunch a browser
- *  for every scrape in a burst (e.g. a queue of on-demand organizer fetches). */
-const REFRESH_TTL_MS = 10 * 60 * 1000;
-let lastAttemptAt = 0;
-let inFlight: Promise<boolean> | null = null;
+/**
+ * Whether this process has the profile open for scraping. Chromium locks a
+ * profile to one browser, so a second open would fail; tracking it lets
+ * best-effort callers fall back instead of erroring.
+ */
+let profileInUse = false;
 
-async function doRefresh(): Promise<boolean> {
-  let context: BrowserContext | undefined;
+/**
+ * Open a headless scraping session on the dedicated, logged-in profile.
+ *
+ * All Facebook traffic goes through this one profile. It used to be copied:
+ * the profile's cookies went into .env and every scrape replayed them in a
+ * fresh browser. Facebook rotates `xs` as it's used, so the scraper's copy
+ * moved on while the profile still held the replaced one — and loading FB
+ * with a superseded session token reads as a stolen cookie, so FB revoked the
+ * whole session (about once a day). Scraping in the profile itself keeps one
+ * client and one cookie jar, with every rotation saved to disk.
+ */
+export async function openFbSession(): Promise<BrowserSession> {
+  if (profileInUse) {
+    throw new Error("The Facebook browser profile is already open in this process.");
+  }
+  profileInUse = true;
   try {
-    context = await launchProfile(true);
-    const page = context.pages()[0] ?? (await context.newPage());
-    await page.goto(HOME, { waitUntil: "domcontentloaded", timeout: 60000 });
-    await sleep(2000);
-    if (!(await isLoggedIn(context))) {
-      console.log(
-        "    · FB session auto-refresh skipped — dedicated profile not logged " +
-          "in (run `npm run fb:login`).",
-      );
-      return false;
-    }
-    const cookies = await persistSession(context);
-    if (!cookies) return false;
-    console.log(
-      `    · Refreshed FB session from browser profile (${Object.keys(cookies).join(", ")}).`,
-    );
-    return true;
+    const session = await openProfileSession(PROFILE_DIR);
+    return {
+      ...session,
+      close: async () => {
+        try {
+          await session.close();
+        } finally {
+          profileInUse = false;
+        }
+      },
+    };
   } catch (err) {
-    console.warn(
-      `    · FB session auto-refresh failed (using existing .env cookies): ${(err as Error).message}`,
-    );
-    return false;
-  } finally {
-    if (context) await context.close().catch(() => {});
+    profileInUse = false;
+    throw err;
   }
 }
 
 /**
- * Best-effort refresh run at the top of every scrape (cron, sync, on-demand
- * fetch). Reloads FB in the persistent profile so the server rotates the
- * session, then copies the live cookies into .env + the running process — so a
- * rotated/expired `xs` is picked up without manual intervention.
- *
- * Throttled (REFRESH_TTL_MS) and serialized: a burst of scrapes triggers at
- * most one browser launch. Never throws — if the dedicated profile isn't logged
- * in or anything fails, the existing .env cookies are left untouched and the
- * scrape's own logged-out check still fires the dead-session alert. Returns
- * true only if cookies were actually refreshed.
+ * Session for a one-off, best-effort page read (e.g. a source's name): the
+ * profile when it's free, otherwise an anonymous browser — public pages still
+ * resolve, and a crawl holding the profile isn't disturbed.
  */
-export async function ensureFreshSession(): Promise<boolean> {
-  if (inFlight) return inFlight;
-  if (Date.now() - lastAttemptAt < REFRESH_TTL_MS) return false;
-  lastAttemptAt = Date.now();
-  inFlight = doRefresh();
-  try {
-    return await inFlight;
-  } finally {
-    inFlight = null;
-  }
+export async function openLookupSession(): Promise<BrowserSession> {
+  if (profileInUse) return openSession();
+  return openFbSession().catch(() => openSession());
 }

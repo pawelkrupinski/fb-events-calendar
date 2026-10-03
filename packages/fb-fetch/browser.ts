@@ -49,7 +49,8 @@ export interface FbCookies {
 }
 
 export interface BrowserSession {
-  browser: Browser;
+  /** The launched browser; null for a persistent-profile session (it has none apart from its context). */
+  browser: Browser | null;
   context: BrowserContext;
   close: () => Promise<void>;
 }
@@ -60,21 +61,8 @@ export interface BrowserSession {
  */
 export async function openSession(cookies?: FbCookies): Promise<BrowserSession> {
   const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({
-    userAgent: USER_AGENT,
-    viewport: { width: 1280, height: 900 },
-    locale: "en-US",
-  });
-  // tsx/esbuild's keepNames transform wraps named inner functions in our
-  // page.evaluate bodies with a __name(fn, "name") helper. That helper only
-  // exists in the bundler's scope, not the browser's, so any evaluate that
-  // declares a named inner function throws "ReferenceError: __name is not
-  // defined" once Playwright serializes it into the page. Shim it as identity
-  // for every page in this context. Passed as a string so esbuild doesn't
-  // transform the shim itself (which would reintroduce the reference).
-  await context.addInitScript({
-    content: "globalThis.__name = globalThis.__name || ((fn) => fn);",
-  });
+  const context = await browser.newContext(CONTEXT_OPTIONS);
+  await shimEvaluate(context);
   if (cookies) {
     const base = { path: "/", httpOnly: false, secure: true } as const;
     const mk = (name: string, value: string) => ({
@@ -96,6 +84,48 @@ export async function openSession(cookies?: FbCookies): Promise<BrowserSession> 
       await browser.close();
     },
   };
+}
+
+/**
+ * Open a headless session on a persistent browser profile that was logged into
+ * Facebook beforehand. Unlike {@link openSession}'s injected cookies, the
+ * profile keeps Facebook's full cookie jar on disk and saves every rotation FB
+ * makes during the session — so it stays logged in across runs instead of
+ * replaying a copied `xs` that Facebook has since replaced. A profile can be
+ * open in only one browser at a time; a second open fails on its lock.
+ */
+export async function openProfileSession(profileDir: string): Promise<BrowserSession> {
+  const context = await chromium.launchPersistentContext(profileDir, {
+    headless: true,
+    ...CONTEXT_OPTIONS,
+  });
+  await shimEvaluate(context);
+  return {
+    browser: null,
+    context,
+    close: async () => {
+      await context.close();
+    },
+  };
+}
+
+const CONTEXT_OPTIONS = {
+  userAgent: USER_AGENT,
+  viewport: { width: 1280, height: 900 },
+  locale: "en-US",
+};
+
+async function shimEvaluate(context: BrowserContext): Promise<void> {
+  // tsx/esbuild's keepNames transform wraps named inner functions in our
+  // page.evaluate bodies with a __name(fn, "name") helper. That helper only
+  // exists in the bundler's scope, not the browser's, so any evaluate that
+  // declares a named inner function throws "ReferenceError: __name is not
+  // defined" once Playwright serializes it into the page. Shim it as identity
+  // for every page in this context. Passed as a string so esbuild doesn't
+  // transform the shim itself (which would reintroduce the reference).
+  await context.addInitScript({
+    content: "globalThis.__name = globalThis.__name || ((fn) => fn);",
+  });
 }
 
 /**

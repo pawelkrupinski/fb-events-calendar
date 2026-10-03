@@ -17,7 +17,7 @@ import {
   logStep,
   openSession,
   sourceTag,
-  type FbCookies,
+  type BrowserSession,
 } from "./browser.js";
 
 /**
@@ -47,9 +47,9 @@ function cleanSourceName(raw: string): string | null {
  */
 export async function resolveSourceName(
   url: string,
-  cookies?: FbCookies,
+  open: () => Promise<BrowserSession> = () => openSession(),
 ): Promise<string | null> {
-  const session = await openSession(cookies);
+  const session = await open();
   try {
     const page = await session.context.newPage();
     try {

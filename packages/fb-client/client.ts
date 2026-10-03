@@ -92,8 +92,8 @@ class SessionKeeper {
   constructor(
     private readonly recycleAfter: number,
     private readonly maxRestarts: number,
-    /** Resolved fresh on every browser open/replace, in case cookies rotate mid-crawl. */
-    private readonly getCookies: () => Promise<FbCookies | undefined>,
+    /** Opens a browser session; called on every open/replace. */
+    private readonly openFresh: () => Promise<BrowserSession>,
   ) {}
 
   /** How many times a dead browser had to be replaced. */
@@ -102,7 +102,7 @@ class SessionKeeper {
   }
 
   async open(): Promise<void> {
-    this.session = await openSession(await this.getCookies());
+    this.session = await this.openFresh();
   }
 
   /** The live context. Only valid between {@link open} and {@link close}. */
@@ -180,7 +180,7 @@ class SessionKeeper {
       const old = this.session;
       this.session = null;
       await old?.close().catch(() => {});
-      this.session = await openSession(await this.getCookies());
+      this.session = await this.openFresh();
       this.gen++;
       this.used = 0;
     })();
@@ -307,6 +307,14 @@ export interface FbClientOptions {
    */
   prepareSession?: () => Promise<unknown> | unknown;
   /**
+   * Custom session opener used instead of injecting {@link cookies} into a
+   * fresh browser — e.g. one that opens a persistent, already-logged-in browser
+   * profile, so cookies Facebook rotates mid-crawl are kept rather than thrown
+   * away. Called on every browser open/replace. Implies an authenticated
+   * session: the logged-out checks apply as they do for cookies.
+   */
+  openSession?: () => Promise<BrowserSession>;
+  /**
    * How many channels to crawl at once (default 1). Each runs on its own page
    * within the one shared logged-in context. Kept low to bound Facebook request
    * rate and ban risk — raising it makes a crawl faster but more conspicuous.
@@ -345,6 +353,7 @@ export class FbClient {
   private readonly frequency?: string;
   private readonly cookies?: CookiesSource;
   private readonly prepareSession?: () => Promise<unknown> | unknown;
+  private readonly openSession?: () => Promise<BrowserSession>;
   private readonly concurrency: number;
   private readonly throttleLimit: number;
   private readonly recycleAfter: number;
@@ -360,6 +369,7 @@ export class FbClient {
     this.frequency = opts.frequency;
     this.cookies = opts.cookies;
     this.prepareSession = opts.prepareSession;
+    this.openSession = opts.openSession;
     this.concurrency = opts.concurrency ?? 1;
     this.throttleLimit = opts.throttleLimit ?? 2;
     this.recycleAfter = opts.recycleAfter ?? 8;
@@ -450,13 +460,15 @@ export class FbClient {
     // session regardless of whether this helped.
     if (this.prepareSession) await this.prepareSession();
 
-    const getCookies = () => resolveCookies(this.cookies);
-    const keeper = new SessionKeeper(this.recycleAfter, this.maxBrowserRestarts, getCookies);
+    const openFresh =
+      this.openSession ?? (async () => openSession(await resolveCookies(this.cookies)));
+    const keeper = new SessionKeeper(this.recycleAfter, this.maxBrowserRestarts, openFresh);
     await keeper.open();
     try {
-      // Fail fast if auth cookies are configured but the session is logged out.
-      const cookies = await getCookies();
-      if (cookies && !(await isLoggedIn(keeper.context))) {
+      // Fail fast if the session is meant to be authenticated but is logged out.
+      const authenticated =
+        this.openSession != null || (await resolveCookies(this.cookies)) != null;
+      if (authenticated && !(await isLoggedIn(keeper.context))) {
         throw new FbSessionError(
           "Facebook session is not logged in — the session cookie has likely " +
             "expired. Refresh the configured cookies, then re-run.",
@@ -515,7 +527,7 @@ export class FbClient {
           // The session can die mid-crawl (FB rotates/revokes xs). Carrying on
           // would record every private group as empty, so fail the crawl like
           // the up-front check does — schedulers retry, then alert.
-          if (res.loggedOut && cookies) {
+          if (res.loggedOut && authenticated) {
             throw new FbSessionError(
               `Facebook session logged out mid-crawl (at ${ch.url}) — the ` +
                 "session cookie has likely expired. Run `npm run fb:login`, then re-run.",

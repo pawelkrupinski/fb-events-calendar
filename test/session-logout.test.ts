@@ -90,6 +90,27 @@ describe("session dying mid-crawl", () => {
     expect(done).toEqual(["a"]);
   });
 
+  it("fails the crawl too when crawling in a custom (profile) session", async () => {
+    loggedOutAt.add("b");
+    const done: string[] = [];
+    let opened = 0;
+    const client = new FbClient({
+      recycleAfter: 0,
+      openSession: async () => {
+        opened++;
+        return { browser: null, context: {} as never, close: async () => {} };
+      },
+    });
+    await expect(
+      client.crawlOnce({
+        channels: channels("a", "b", "c"),
+        listener: { onSourceComplete: (r) => done.push(r.source) },
+      }),
+    ).rejects.toBeInstanceOf(FbSessionError);
+    expect(opened).toBe(1);
+    expect(done).toEqual(["a"]);
+  });
+
   it("carries on for a deliberately cookie-less (public-only) crawl", async () => {
     loggedOutAt.add("b");
     const done: string[] = [];

@@ -44,41 +44,34 @@ npx playwright install chromium   # one-time: the scraper drives a real browser
 cp .env.example .env              # then edit .env (see below)
 ```
 
-### 1. Facebook cookies
+### 1. Facebook login
 
-Private group / account events need your logged-in session. In a browser logged
-into Facebook: **DevTools → Application → Cookies → https://www.facebook.com**,
-copy the **values** of `c_user` and `xs` into `.env`:
-
-```
-FB_C_USER=100000000000000
-FB_XS=...
-```
-
-These expire periodically — if scrapes start returning nothing, re-paste them.
-(Public events scrape without cookies, but groups generally won't.)
-
-**Or let it self-refresh.** Instead of hand-copying, log in once to a dedicated
-Playwright profile and let a script keep `.env` fresh:
+Private group / account events need your logged-in session. Log in once to a
+dedicated Playwright profile:
 
 ```
 npm run fb:login     # opens a Chromium window — log in once (incl. 2FA)
-npm run fb:refresh   # reloads FB, writes the current c_user/xs/datr into .env
 ```
 
-`fb:refresh` is headless: it reloads Facebook in the persistent profile so the
-server rotates a fresh `xs`, then copies the live cookies into `.env`. It exits
-non-zero if the session has truly died, so the dead-session alert still fires —
-at which point re-run `fb:login` once. The profile lives in `data/fb-profile`
-(gitignored) and is separate from your everyday browser.
+The profile lives in `data/fb-profile` (gitignored) and is separate from your
+everyday browser. **Every scrape runs inside this profile** — the cron run, the
+admin "Skanuj teraz" / sync buttons, the organizer "Pobierz wydarzenia"
+on-demand fetch, and source-name lookups — so the cookies Facebook rotates as
+it's used are saved straight back to the profile and the session stays alive on
+its own. Re-run `fb:login` only if the dead-session alert fires.
 
-**This runs automatically.** Once you've done `fb:login`, every scrape — the
-cron run, the admin "Skanuj teraz" / sync buttons, and the organizer "Pobierz
-wydarzenia" on-demand fetch — refreshes the session from the profile first
-(throttled to at most once per 10 min, best-effort, never blocks the scrape).
-So in normal use the `.env` cookies keep themselves valid and you only touch
-`fb:login` when the underlying login finally dies. `fb:refresh` remains the
-manual/scheduled trigger if you want one.
+Don't copy the profile's cookies into another browser. Facebook treats a
+replaced `xs` showing up again as a stolen session and logs the account out —
+which is what the old "copy cookies into `.env` and replay them in a fresh
+browser" setup did, about once a day.
+
+A profile can be open in only one browser at a time, so CLI scrapes
+(`npm run scrape` / `sync`) fail with a profile-lock error while the server is
+mid-crawl; re-run them once it's done.
+
+(`FB_C_USER` / `FB_XS` in `.env` are now used only by the one-off
+`discover-groups.ts` helper; prefer `npm run groups:list`, which uses the
+profile.)
 
 ### 2. Watchlist
 
