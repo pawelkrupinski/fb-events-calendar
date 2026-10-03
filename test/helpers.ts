@@ -51,6 +51,8 @@ export function makeEvent(overrides: Partial<AppEvent> = {}): AppEvent {
     timezone: "UTC",
     location: null,
     city: null,
+    lat: null,
+    lng: null,
     description: null,
     url: null,
     coverUrl: null,

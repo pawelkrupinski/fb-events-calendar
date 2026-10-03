@@ -61,6 +61,23 @@ describe("parseEventPage", () => {
     expect(e.scrapedAt).toBe(99);
   });
 
+  it("reads place coordinates from the full event_place copy", () => {
+    // FB's shape: a slim event_place (no location) first, then the full one.
+    const h = `{"start_timestamp":1700000000}
+      {"event_place":{"__typename":"FreeformPlace","name":"Jezioro Strzeszy\\u0144skie","id":"1"}}
+      {"event_place":{"__typename":"FreeformPlace","contextual_name":"Jezioro Strzeszy\\u0144skie","location":{"latitude":52.459628892298,"longitude":16.830481385307},"name":"Jezioro Strzeszy\\u0144skie"}}`;
+    const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
+    expect(e.lat).toBe(52.459628892298);
+    expect(e.lng).toBe(16.830481385307);
+  });
+
+  it("leaves coordinates null when event_place is null", () => {
+    const h = `{"start_timestamp":1700000000}{"event_place":null}`;
+    const e = parseEventPage(h, "T", stub, "s", "group", 1)!;
+    expect(e.lat).toBeNull();
+    expect(e.lng).toBeNull();
+  });
+
   it("returns null when there is no start timestamp", () => {
     expect(parseEventPage("<title>x</title>", "x", stub, "s", "group", 1)).toBeNull();
   });

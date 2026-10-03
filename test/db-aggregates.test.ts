@@ -105,3 +105,28 @@ describe("tagCounts", () => {
     ]);
   });
 });
+
+// Runs last: adds rows under its own source so the counts above stay intact.
+describe("cityCounts with coordinates", () => {
+  it("files events within 20 km of Poznań under Poznań, whatever their parsed city", () => {
+    const D = "https://www.facebook.com/groups/ddd/";
+    upsertEvents([
+      // Jezioro Strzeszyńskie, ~7 km out — a venue name parsed as the "city".
+      makeEvent({ fbid: "d1", title: "D1", source: D, city: "Jezioro Strzeszyńskie", lat: 52.4596, lng: 16.8305 }),
+      // Swarzędz, ~11 km out.
+      makeEvent({ fbid: "d2", title: "D2", source: D, city: "Swarzędz", lat: 52.4106, lng: 17.0789 }),
+      // No parsed city but coordinates in Poznań.
+      makeEvent({ fbid: "d3", title: "D3", source: D, city: null, lat: 52.4072, lng: 16.8894 }),
+      // Gniezno, ~45 km out — keeps its own city.
+      makeEvent({ fbid: "d4", title: "D4", source: D, city: "Gniezno", lat: 52.535, lng: 17.5826 }),
+    ]);
+    const cities = cityCounts().map((c) => [c.city, c.count]);
+    expect(cities).toEqual([
+      ["Poznań", 7],
+      ["Gniezno", 1],
+      ["Kraków", 1],
+      ["Warszawa", 1],
+      ["(brak miasta)", 2],
+    ]);
+  });
+});

@@ -144,6 +144,15 @@ export function parseEventPage(
     ) ??
     firstString(html, /"contextual_name":"((?:[^"\\]|\\.)*)"/);
 
+  // Place coordinates: the full event_place copy carries
+  // "location":{"latitude":..,"longitude":..} among its top-level fields (the
+  // slim copy has none). [^{}] keeps the match inside that one object. Free-
+  // form places ("Jezioro Strzeszyńskie") have them too — that's what lets the
+  // city filter place them by distance when the name says nothing.
+  const coords = html.match(
+    /"event_place":\{[^{}]*?"location":\{"latitude":(-?\d+(?:\.\d+)?),"longitude":(-?\d+(?:\.\d+)?)\}/,
+  );
+
   const timezone = firstString(html, /"tz_display_name":"((?:[^"\\]|\\.)*)"/);
 
   // Attendance: prefer the combined connected-users count, then going, then
@@ -162,6 +171,8 @@ export function parseEventPage(
     timezone: timezone ?? null,
     location: location ?? null,
     city: extractCity(location),
+    lat: coords ? Number(coords[1]) : null,
+    lng: coords ? Number(coords[2]) : null,
     description: description ?? null,
     url: stub.url,
     coverUrl: cover ?? null,

@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { config, loadWatchlist } from "./config.js";
-import { cityKey, extractCity, NO_CITY_KEY } from "./city.js";
+import { cityKey, extractCity, filterCity, NO_CITY_KEY } from "./city.js";
 import {
   type AppEvent,
   type EventRow,
@@ -189,6 +189,8 @@ export function migrate(): void {
     "last_scraped_at INTEGER NOT NULL DEFAULT 0",
   );
   addColumnIfMissing(d, "events", "city", "city TEXT");
+  addColumnIfMissing(d, "events", "lat", "lat REAL");
+  addColumnIfMissing(d, "events", "lng", "lng REAL");
   addColumnIfMissing(
     d,
     "organizers",
@@ -385,11 +387,12 @@ export function upsertEvents(events: AppEvent[]): number {
   const d = getDb();
   const stmt = d.prepare(`
     INSERT INTO events (
-      fbid, title, start_ts, end_ts, timezone, location, city, description,
-      url, cover_url, source, source_type, attendees, scraped_at,
+      fbid, title, start_ts, end_ts, timezone, location, city, lat, lng,
+      description, url, cover_url, source, source_type, attendees, scraped_at,
       checked_at, refresh_misses
     ) VALUES (
-      :fbid, :title, :start_ts, :end_ts, :timezone, :location, :city, :description,
+      :fbid, :title, :start_ts, :end_ts, :timezone, :location, :city, :lat, :lng,
+      :description,
       :url, :cover_url, :source, :source_type, :attendees, :scraped_at,
       :scraped_at, 0
     )
@@ -400,6 +403,8 @@ export function upsertEvents(events: AppEvent[]): number {
       timezone=excluded.timezone,
       location=excluded.location,
       city=excluded.city,
+      lat=excluded.lat,
+      lng=excluded.lng,
       description=excluded.description,
       url=excluded.url,
       cover_url=excluded.cover_url,
@@ -1210,17 +1215,29 @@ export function cityCounts(): Array<{ city: string; key: string; count: number }
   const d = getDb();
   const rows = d
     .prepare(
-      `SELECT city, COUNT(*) AS count FROM events
-       WHERE city IS NOT NULL AND city != ''
-       GROUP BY city`,
+      `SELECT city, lat, lng, COUNT(*) AS count FROM events GROUP BY city, lat, lng`,
     )
-    .all() as unknown as Array<{ city: string; count: number }>;
+    .all() as unknown as Array<{
+      city: string | null;
+      lat: number | null;
+      lng: number | null;
+      count: number;
+    }>;
   // Merge spelling variants under one folded key, keeping the most-used spelling.
   const merged = new Map<
     string,
     { key: string; count: number; labels: Map<string, number> }
   >();
-  for (const { city, count } of rows) {
+  // Each row is filed under its filter city (a metro area when its coordinates
+  // fall inside one), the same mapping the calendar's per-event matching uses.
+  let noCityCount = 0;
+  for (const row of rows) {
+    const city = filterCity(row.city, row.lat, row.lng);
+    const count = row.count;
+    if (!city) {
+      noCityCount += count;
+      continue;
+    }
     const key = cityKey(city);
     const entry = merged.get(key) ?? { key, count: 0, labels: new Map() };
     entry.count += count;
@@ -1238,11 +1255,8 @@ export function cityCounts(): Array<{ city: string; key: string; count: number }
 
   // Events whose location yields no city (Google-Maps links, online, junk) get
   // a trailing "(brak miasta)" chip so they can still be included when filtering.
-  const noCity = d
-    .prepare(`SELECT COUNT(*) AS count FROM events WHERE city IS NULL OR city = ''`)
-    .get() as unknown as { count: number };
-  if (noCity.count > 0) {
-    cities.push({ city: "(brak miasta)", key: NO_CITY_KEY, count: noCity.count });
+  if (noCityCount > 0) {
+    cities.push({ city: "(brak miasta)", key: NO_CITY_KEY, count: noCityCount });
   }
   return cities;
 }

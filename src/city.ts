@@ -98,3 +98,39 @@ export function extractCity(location: string | null | undefined): string | null 
     return null;
   return city;
 }
+
+/**
+ * Metro areas whose filter chip also covers the surroundings: an event whose
+ * place lies within `radiusKm` of the centre files under `city`, whatever its
+ * address says ("Swarzędz", a lake, a venue name).
+ */
+const METRO_AREAS = [{ city: "Poznań", lat: 52.4064, lng: 16.9252, radiusKm: 20 }];
+
+/** Great-circle distance in km between two lat/lng points (haversine). */
+function distanceKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLng = (lng2 - lng1) * rad;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLng / 2) ** 2;
+  return 2 * 6371 * Math.asin(Math.sqrt(a));
+}
+
+/**
+ * The city an event is filed under in the calendar's city filter: the metro
+ * area it falls inside when we have its coordinates, else its parsed city.
+ */
+export function filterCity(
+  city: string | null,
+  lat: number | null,
+  lng: number | null,
+): string | null {
+  if (lat != null && lng != null) {
+    const area = METRO_AREAS.find(
+      (m) => distanceKm(lat, lng, m.lat, m.lng) <= m.radiusKm,
+    );
+    if (area) return area.city;
+  }
+  return city;
+}

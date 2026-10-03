@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { extractCity, cityKey } from "../src/city.js";
+import { extractCity, cityKey, filterCity } from "../src/city.js";
 
 describe("extractCity", () => {
   it("pulls the city out of a full Polish address", () => {
@@ -29,5 +29,16 @@ describe("cityKey", () => {
     expect(cityKey("Poznań")).toBe(cityKey("Poznan"));
     expect(cityKey("POZNAŃ")).toBe(cityKey("poznań"));
     expect(cityKey("Wrocław")).toBe(cityKey("Wroclaw"));
+  });
+});
+
+describe("filterCity", () => {
+  it("files coordinates within 20 km of Poznań under Poznań", () => {
+    expect(filterCity("Jezioro Strzeszyńskie", 52.4596, 16.8305)).toBe("Poznań");
+    expect(filterCity(null, 52.4106, 17.0789)).toBe("Poznań");
+  });
+  it("keeps the parsed city outside the radius or without coordinates", () => {
+    expect(filterCity("Gniezno", 52.535, 17.5826)).toBe("Gniezno");
+    expect(filterCity("Jezioro Strzeszyńskie", null, null)).toBe("Jezioro Strzeszyńskie");
   });
 });

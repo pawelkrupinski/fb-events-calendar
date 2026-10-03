@@ -1,3 +1,5 @@
+import { filterCity } from "./city.js";
+
 /** Where an event came from. */
 export type SourceType = "group" | "organizer";
 
@@ -25,6 +27,9 @@ export interface AppEvent {
   location: string | null;
   /** City derived from `location` (e.g. "Poznań"); null when none/online. */
   city: string | null;
+  /** Place coordinates from FB's event_place; null when FB gives none. */
+  lat: number | null;
+  lng: number | null;
   description: string | null;
   url: string | null;
   coverUrl: string | null;
@@ -156,6 +161,8 @@ export interface EventRow {
   timezone: string | null;
   location: string | null;
   city: string | null;
+  lat: number | null;
+  lng: number | null;
   description: string | null;
   url: string | null;
   cover_url: string | null;
@@ -174,6 +181,8 @@ export function toRow(e: AppEvent): EventRow {
     timezone: e.timezone,
     location: e.location,
     city: e.city,
+    lat: e.lat,
+    lng: e.lng,
     description: e.description,
     url: e.url,
     cover_url: e.coverUrl,
@@ -193,6 +202,8 @@ export function fromRow(r: EventRow): AppEvent {
     timezone: r.timezone,
     location: r.location,
     city: r.city,
+    lat: r.lat,
+    lng: r.lng,
     description: r.description,
     url: r.url,
     coverUrl: r.cover_url,
@@ -235,7 +246,8 @@ export function toCalendarEvent(e: AppEvent): CalendarEvent {
     ...(e.url ? { url: e.url } : {}),
     extendedProps: {
       location: e.location,
-      city: e.city,
+      // The filter city: events within a metro area's radius file under it.
+      city: filterCity(e.city, e.lat, e.lng),
       description: e.description,
       source: e.source,
       sourceType: e.sourceType,

@@ -21,6 +21,8 @@ function ev(overrides: Partial<AppEvent>): AppEvent {
     timezone: "UTC",
     location: "Somewhere",
     city: null,
+    lat: null,
+    lng: null,
     description: "desc",
     url: "https://fb/x",
     coverUrl: null,
